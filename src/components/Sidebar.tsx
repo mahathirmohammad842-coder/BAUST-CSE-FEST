@@ -147,19 +147,31 @@ export function Sidebar({
             keywords: ['notices', 'broadcasts', 'delivery'],
             matchRoutes: ['announcements', 'delivery-detail'],
           },
-          {
-            id: 'inbox',
-            label: 'Notifications',
-            icon: Bell,
-            badge:
-              unreadNotificationCount > 0 ? unreadNotificationCount : undefined,
-            badgeTitle:
-              unreadNotificationCount > 0
-                ? `${unreadNotificationCount} unread notification${unreadNotificationCount === 1 ? '' : 's'}`
-                : undefined,
-            badgeTone: 'amber',
-            keywords: ['inbox', 'alerts', 'unread'],
-          },
+          ...(activeRole === 'Super Admin'
+            ? [
+                {
+                  id: 'inbox' as const,
+                  label: 'Enterprise Notification Center',
+                  icon: Bell,
+                  badge:
+                    unreadNotificationCount > 0
+                      ? unreadNotificationCount
+                      : undefined,
+                  badgeTitle:
+                    unreadNotificationCount > 0
+                      ? `${unreadNotificationCount} unread notification${unreadNotificationCount === 1 ? '' : 's'}`
+                      : undefined,
+                  badgeTone: 'amber' as const,
+                  keywords: [
+                    'inbox',
+                    'notifications',
+                    'alerts',
+                    'unread',
+                    'enterprise',
+                  ],
+                },
+              ]
+            : []),
           {
             id: 'composer',
             label: 'Create Notice',

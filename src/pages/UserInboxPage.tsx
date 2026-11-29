@@ -202,15 +202,21 @@ const ALL_CATEGORIES: {
   id: UnifiedCategoryFilter;
   label: string;
   icon: typeof Bell;
+  superAdminOnly?: boolean;
 }[] = [
   { id: 'All', label: 'All Categories', icon: Inbox },
-  { id: 'System', label: 'System', icon: Monitor },
+  { id: 'System', label: 'System', icon: Monitor, superAdminOnly: true },
   { id: 'Announcement', label: 'Announcement', icon: Megaphone },
-  { id: 'Approval', label: 'Approval', icon: UserCheck },
-  { id: 'Role Changes', label: 'Role Changes', icon: Award },
+  { id: 'Approval', label: 'Approval', icon: UserCheck, superAdminOnly: true },
+  {
+    id: 'Role Changes',
+    label: 'Role Changes',
+    icon: Award,
+    superAdminOnly: true,
+  },
   { id: 'Events', label: 'Events', icon: Calendar },
   { id: 'Messages', label: 'Messages', icon: MessageSquare },
-  { id: 'Security', label: 'Security', icon: ShieldCheck },
+  { id: 'Security', label: 'Security', icon: ShieldCheck, superAdminOnly: true },
   { id: 'Alerts', label: 'Alerts', icon: AlertTriangle },
 ];
 
@@ -432,10 +438,30 @@ export function UserInboxPage({
     }, 3200);
   };
 
+  const visibleCategories = useMemo(
+    () =>
+      isSuperAdmin
+        ? ALL_CATEGORIES
+        : ALL_CATEGORIES.filter((cat) => !cat.superAdminOnly),
+    [isSuperAdmin]
+  );
+
   useEffect(() => {
     setRecentSearches(loadRecentSearches(activeRole));
     setSelectedIds([]);
   }, [activeRole]);
+
+  useEffect(() => {
+    if (
+      !isSuperAdmin &&
+      (selectedCategory === 'System' ||
+        selectedCategory === 'Approval' ||
+        selectedCategory === 'Role Changes' ||
+        selectedCategory === 'Security')
+    ) {
+      setSelectedCategory('All');
+    }
+  }, [isSuperAdmin, selectedCategory]);
 
   useEffect(() => {
     if (initialSelectedNoticeId) {
@@ -488,13 +514,22 @@ export function UserInboxPage({
         notice.isReadByCurrentRole?.[activeRole] ||
         false;
       const createdAt = notice.publishedAt || notice.createdAt;
+      const rawCategory = mapAnnouncementCategory(notice);
+      const safeCategory: EnterpriseNotificationCategory =
+        !isSuperAdmin &&
+        (rawCategory === 'System' ||
+          rawCategory === 'Approval' ||
+          rawCategory === 'Role Changes' ||
+          rawCategory === 'Security')
+          ? 'Announcement'
+          : rawCategory;
       items.push({
         id: notice.id,
         sourceKind: 'announcement',
         title: notice.title,
         body: notice.body,
         summary: notice.summary || notice.body.slice(0, 140),
-        category: mapAnnouncementCategory(notice),
+        category: safeCategory,
         senderName: notice.senderName || 'BAUST CSE Fest Organizing Committee',
         senderRole: notice.senderRole,
         priority: normalizePriority(notice.priority),
@@ -533,17 +568,26 @@ export function UserInboxPage({
         continue;
       }
       const itemId = `cloud-alert:${alert.id}`;
+      const rawAlertCategory = normalizeCloudAlertCategory(
+        alert.category,
+        alert.title,
+        alert.priority
+      );
+      const safeAlertCategory: EnterpriseNotificationCategory =
+        !isSuperAdmin &&
+        (rawAlertCategory === 'System' ||
+          rawAlertCategory === 'Approval' ||
+          rawAlertCategory === 'Role Changes' ||
+          rawAlertCategory === 'Security')
+          ? 'Announcement'
+          : rawAlertCategory;
       items.push({
         id: itemId,
         sourceKind: 'cloud-alert',
         title: alert.title || 'Platform Notification',
         body: alert.body || 'System notification alert recorded in workspace.',
         summary: (alert.body || '').slice(0, 140),
-        category: normalizeCloudAlertCategory(
-          alert.category,
-          alert.title,
-          alert.priority
-        ),
+        category: safeAlertCategory,
         senderName: alert.senderName || 'BAUST CSE Fest System',
         priority: normalizePriority(alert.priority),
         channel: alert.channel || 'In-App',
@@ -567,9 +611,9 @@ export function UserInboxPage({
       });
     }
 
-    // 3. Approval events (Approval category)
-    for (const log of approvalLogs) {
-      if (!isSuperAdmin && log.userId !== activeUser.id) continue;
+    // 3. Approval events (Approval category — Super Admin Enterprise Notification Center only)
+    if (isSuperAdmin) {
+      for (const log of approvalLogs) {
       const stateKey = `approval-evt:${log.id}`;
       const state =
         notificationStates[stateKey] ??
@@ -608,10 +652,11 @@ export function UserInboxPage({
         ],
       });
     }
+    }
 
-    // 4. Role changes (Role Changes category)
-    for (const rc of roleChangeLogs) {
-      if (!isSuperAdmin && rc.userId !== activeUser.id) continue;
+    // 4. Role changes (Role Changes category — Super Admin Enterprise Notification Center only)
+    if (isSuperAdmin) {
+      for (const rc of roleChangeLogs) {
       const stateKey = `role-evt:${rc.id}`;
       const state =
         notificationStates[stateKey] ??
@@ -644,6 +689,7 @@ export function UserInboxPage({
           { label: 'Current Role', value: rc.newRole },
         ],
       });
+    }
     }
 
     // 5. Organizer direct messages & replies (Messages category)
@@ -687,58 +733,59 @@ export function UserInboxPage({
       });
     }
 
-    // 6. Security & System Activity Logs
-    for (const act of activityLogs.slice(0, 80)) {
-      if (!isSuperAdmin && act.userId !== activeUser.id) continue;
-      const actionLower = act.action.toLowerCase();
-      const isSecurity =
-        act.category === 'security' ||
-        actionLower.includes('block') ||
-        actionLower.includes('suspend') ||
-        actionLower.includes('password') ||
-        actionLower.includes('security') ||
-        actionLower.includes('delete') ||
-        actionLower.includes('verify');
-      const isSystem =
-        act.category === 'governance' ||
-        actionLower.includes('retention') ||
-        actionLower.includes('restore') ||
-        actionLower.includes('profile') ||
-        actionLower.includes('sync');
-      if (!isSecurity && !isSystem) continue;
+    // 6. Security & System Activity Logs (Super Admin Enterprise Notification Center only)
+    if (isSuperAdmin) {
+      for (const act of activityLogs.slice(0, 80)) {
+        const actionLower = act.action.toLowerCase();
+        const isSecurity =
+          act.category === 'security' ||
+          actionLower.includes('block') ||
+          actionLower.includes('suspend') ||
+          actionLower.includes('password') ||
+          actionLower.includes('security') ||
+          actionLower.includes('delete') ||
+          actionLower.includes('verify');
+        const isSystem =
+          act.category === 'governance' ||
+          actionLower.includes('retention') ||
+          actionLower.includes('restore') ||
+          actionLower.includes('profile') ||
+          actionLower.includes('sync');
+        if (!isSecurity && !isSystem) continue;
 
-      const stateKey = `act-evt:${act.id}`;
-      const state =
-        notificationStates[stateKey] ??
-        createDefaultPersonalNotificationState();
-      items.push({
-        id: stateKey,
-        sourceKind: 'event-feed',
-        title: `${act.action.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}`,
-        body: act.details || `${act.actorName} performed ${act.action}.`,
-        summary: `${act.actorName} · ${act.details || act.action}`,
-        category: isSecurity ? 'Security' : 'System',
-        senderName: act.actorName || 'System Audit Engine',
-        priority:
-          actionLower.includes('block') || actionLower.includes('delete')
-            ? 'High'
-            : 'Normal',
-        channel: 'System Audit',
-        createdAt: act.createdAt,
-        isRead: state.read,
-        isArchived: state.archived,
-        archivedAt: state.archivedAt,
-        isDeleted: state.deleted,
-        deletedAt: state.deletedAt,
-        isStarred: state.starred,
-        isSaved: state.saved,
-        isPinned: state.pinned,
-        stateKey,
-        metadata: [
-          { label: 'Actor', value: act.actorName },
-          { label: 'Event Type', value: act.action },
-        ],
-      });
+        const stateKey = `act-evt:${act.id}`;
+        const state =
+          notificationStates[stateKey] ??
+          createDefaultPersonalNotificationState();
+        items.push({
+          id: stateKey,
+          sourceKind: 'event-feed',
+          title: `${act.action.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}`,
+          body: act.details || `${act.actorName} performed ${act.action}.`,
+          summary: `${act.actorName} · ${act.details || act.action}`,
+          category: isSecurity ? 'Security' : 'System',
+          senderName: act.actorName || 'System Audit Engine',
+          priority:
+            actionLower.includes('block') || actionLower.includes('delete')
+              ? 'High'
+              : 'Normal',
+          channel: 'System Audit',
+          createdAt: act.createdAt,
+          isRead: state.read,
+          isArchived: state.archived,
+          archivedAt: state.archivedAt,
+          isDeleted: state.deleted,
+          deletedAt: state.deletedAt,
+          isStarred: state.starred,
+          isSaved: state.saved,
+          isPinned: state.pinned,
+          stateKey,
+          metadata: [
+            { label: 'Actor', value: act.actorName },
+            { label: 'Event Type', value: act.action },
+          ],
+        });
+      }
     }
 
     // 7. Incident alerts (Alerts category) & Info Requests (Events category)
@@ -1210,7 +1257,9 @@ export function UserInboxPage({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-lg font-bold tracking-tight text-slate-950 dark:text-emerald-50">
-                  Enterprise Notification Center
+                  {isSuperAdmin
+                    ? 'Enterprise Notification Center'
+                    : 'Notifications'}
                 </h1>
                 <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800 tabular-nums dark:bg-emerald-900/60 dark:text-emerald-200">
                   {categoryUnreadCounts.All} unread
@@ -1221,7 +1270,9 @@ export function UserInboxPage({
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-emerald-200/70">
-                Real-time unified alerts for system events, announcements, approvals, role updates, messages, and security.
+                {isSuperAdmin
+                  ? 'Real-time unified alerts for system events, announcements, approvals, role updates, messages, and security.'
+                  : 'Real-time fest announcements, schedule updates, direct messages, and incident alerts.'}
               </p>
             </div>
           </div>
@@ -1389,7 +1440,7 @@ export function UserInboxPage({
               Categories
             </div>
             <nav className="flex flex-row gap-1 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible lg:pb-0">
-              {ALL_CATEGORIES.map((cat) => {
+              {visibleCategories.map((cat) => {
                 const Icon = cat.icon;
                 const active = selectedCategory === cat.id;
                 const unread = categoryUnreadCounts[cat.id];
@@ -1851,13 +1902,13 @@ export function UserInboxPage({
 
                   {/* Metadata Summary Grid */}
                   {selectedItem.metadata && selectedItem.metadata.length > 0 && (
-                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs sm:grid-cols-3 dark:border-emerald-800/60 dark:bg-[#041811]">
+                    <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs sm:grid-cols-3 dark:border-emerald-800/60 dark:bg-[#041811]">
                       {selectedItem.metadata.map((m) => (
-                        <div key={m.label}>
+                        <div key={m.label} className="min-w-0">
                           <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-emerald-300/60">
                             {m.label}
                           </div>
-                          <div className="mt-0.5 font-semibold text-slate-800 dark:text-emerald-100">
+                          <div className="mt-0.5 break-words [overflow-wrap:anywhere] font-semibold text-slate-800 dark:text-emerald-100">
                             {m.value}
                           </div>
                         </div>

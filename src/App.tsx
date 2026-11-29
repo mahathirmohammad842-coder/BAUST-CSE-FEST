@@ -452,13 +452,25 @@ function getUserBlockMessage(
 }
 
 function getSupabaseFailureMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error !== 'object' || error === null || !('message' in error)) {
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error instanceof Error) return error.message || 'Supabase request failed.';
+  if (typeof error !== 'object' || error === null) {
+    return 'Unexpected Supabase error.';
+  }
+  const errObj = error as Record<string, unknown>;
+  const rawMessage =
+    typeof errObj.message === 'string'
+      ? errObj.message
+      : typeof errObj.error_description === 'string'
+        ? errObj.error_description
+        : typeof errObj.msg === 'string'
+          ? errObj.msg
+          : '';
+  if (!rawMessage) {
     return 'Unexpected Supabase error.';
   }
 
-  const message =
-    typeof error.message === 'string' ? error.message : 'Supabase request failed.';
+  const message = rawMessage || 'Supabase request failed.';
   const code =
     'code' in error && typeof error.code === 'string' ? error.code : '';
   if (
@@ -582,9 +594,7 @@ export default function App() {
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
   const passwordRecoveryRef = useRef(false);
   const authActivationRequestRef = useRef(0);
-  const skipNextAnnouncementSyncRef = useRef(false);
-  const [cloudAnnouncementsReadyFor, setCloudAnnouncementsReadyFor] =
-    useState<string | null>(null);
+  const isSigningOutRef = useRef(false);
   const [mode, setMode] = useState<WorkspaceMode>(
     isSupabaseConfigured ? 'inbox' : 'organizer'
   );
@@ -737,6 +747,8 @@ export default function App() {
   const autoRetentionRanForRef = useRef<string | null>(null);
   const notificationBaselineReadyForRef = useRef<string | null>(null);
   const seenNotificationKeysRef = useRef<Set<string>>(new Set());
+  const selfDispatchedAnnouncementIdsRef = useRef<Set<string>>(new Set());
+  const seenToastSignaturesRef = useRef<Set<string>>(new Set());
   const previousApprovalStatusRef = useRef<ApprovalStatus | null>(null);
   const soundPrefsSyncTimerRef = useRef<number | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -793,6 +805,7 @@ export default function App() {
       }
     }
     seenNotificationKeysRef.current = seen;
+    seenToastSignaturesRef.current.clear();
     previousApprovalStatusRef.current = params.approvalStatus;
     notificationBaselineReadyForRef.current = params.userId;
   };
@@ -806,8 +819,14 @@ export default function App() {
 
   const clearAuthenticatedWorkspaceState = () => {
     clearUserScopedStorageCaches();
+    if (soundPrefsSyncTimerRef.current !== null) {
+      window.clearTimeout(soundPrefsSyncTimerRef.current);
+      soundPrefsSyncTimerRef.current = null;
+    }
     notificationBaselineReadyForRef.current = null;
     seenNotificationKeysRef.current.clear();
+    selfDispatchedAnnouncementIdsRef.current.clear();
+    seenToastSignaturesRef.current.clear();
     previousApprovalStatusRef.current = null;
     setEnterpriseToasts([]);
     setEnterpriseNotificationPrefs(DEFAULT_ENTERPRISE_NOTIFICATION_PREFS);
@@ -815,7 +834,6 @@ export default function App() {
     setRetentionLogs([]);
     autoRetentionRanForRef.current = null;
     setCloudUserId(null);
-    setCloudAnnouncementsReadyFor(null);
     setRegisteredUser(null);
     setProfileState({ ...EMPTY_PROFILE_STATE });
     setRegistrationRequests([]);
@@ -1030,7 +1048,6 @@ export default function App() {
           : Promise.resolve([]),
       ]);
       if (!isLatestRequest()) return null;
-      skipNextAnnouncementSyncRef.current = true;
       setAnnouncements(remoteAnnouncements);
       setRooms(remoteRooms.length > 0 ? remoteRooms : INITIAL_ROOMS_FALLBACK);
       setDeliveries(remoteDeliveryLogs);
@@ -1044,7 +1061,6 @@ export default function App() {
       if (remoteAnnouncements.length > 0) {
         setSelectedAnnouncementId(remoteAnnouncements[0].id);
       }
-      setCloudAnnouncementsReadyFor(verifiedId);
 
       const remoteActions = await fetchCloudNotificationActions(verifiedId);
       if (!isLatestRequest()) return null;
@@ -1184,31 +1200,6 @@ export default function App() {
       authListener.subscription.unsubscribe();
     };
   }, []);
-
-  useEffect(() => {
-    if (!supabase || !cloudUserId || cloudAnnouncementsReadyFor !== cloudUserId) {
-      return;
-    }
-    if (
-      !['Organizer', 'Super Admin'].includes(activeRole) ||
-      mode !== 'organizer'
-    ) {
-      return;
-    }
-    if (skipNextAnnouncementSyncRef.current) {
-      skipNextAnnouncementSyncRef.current = false;
-      return;
-    }
-    void saveCloudAnnouncements(
-      announcements,
-      cloudUserId,
-      activeRole === 'Super Admin'
-    ).catch((error: unknown) => {
-      const message = getSupabaseFailureMessage(error);
-      showToast(`Could not sync announcements with Supabase: ${message}`);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [announcements, cloudAnnouncementsReadyFor, cloudUserId]);
 
   useEffect(() => {
     if (isSupabaseConfigured) return;
@@ -1591,7 +1582,6 @@ export default function App() {
         fetchCloudAnnouncements(),
         fetchCloudAnnouncementAuditLogs().catch(() => []),
       ]);
-      skipNextAnnouncementSyncRef.current = true;
       setAnnouncements(remoteAnnouncements);
       setProfileState((previous) => ({
         ...previous,
@@ -1927,6 +1917,7 @@ export default function App() {
             });
           })
           .catch((error: unknown) => {
+            if (isSigningOutRef.current) return;
             showToast(
               `Could not sync notification sound preferences: ${getSupabaseFailureMessage(error)}`
             );
@@ -2028,8 +2019,8 @@ export default function App() {
           broadcastWorkspaceSync('ops');
         })
         .catch((error: unknown) => {
-          const message =
-            error instanceof Error ? error.message : 'Unexpected Supabase error.';
+          if (isSigningOutRef.current) return;
+          const message = getSupabaseFailureMessage(error);
           showToast(`Could not sync your profile with Supabase: ${message}`);
         });
       if (isSelf) {
@@ -2091,8 +2082,8 @@ export default function App() {
     if (persistProfileState(nextState, 'Could not save notification preferences. Check browser storage.')) {
       if (isSupabaseConfigured) {
         void saveCloudProfile(profile).catch((error: unknown) => {
-          const message =
-            error instanceof Error ? error.message : 'Unexpected Supabase error.';
+          if (isSigningOutRef.current) return;
+          const message = getSupabaseFailureMessage(error);
           showToast(
             `Could not sync notification preferences with Supabase: ${message}`
           );
@@ -4201,7 +4192,11 @@ export default function App() {
   );
 
   const inboxRole: WorkspaceRole =
-    activeRole === 'Organizer' ? lastAttendeeRole : activeRole;
+    activeRole === 'Organizer'
+      ? lastAttendeeRole === 'Super Admin'
+        ? 'Organizer'
+        : lastAttendeeRole
+      : activeRole;
 
   const activeProfileUserId = isSupabaseConfigured
     ? cloudUserId ?? ''
@@ -4458,6 +4453,7 @@ export default function App() {
     // 1. Newly delivered announcements targeted to the active user
     for (const notice of announcements) {
       if (notice.trashedAt || notice.status !== 'Delivered') continue;
+      if (selfDispatchedAnnouncementIdsRef.current.has(notice.id)) continue;
       if (notice.senderId && notice.senderId === activeProfileUserId) continue;
 
       const isVisible = isPendingAccount
@@ -4467,7 +4463,7 @@ export default function App() {
       if (!isVisible) continue;
 
       const key = `ann:${notice.id}:${notice.publishedAt || notice.createdAt}`;
-      if (seen.has(key)) continue;
+      if (seen.has(key) || seen.has(`ann-id:${notice.id}`)) continue;
 
       const eventType: NotificationSoundEventType =
         notice.priority === 'Emergency' || notice.priority === 'High'
@@ -4706,7 +4702,8 @@ export default function App() {
       if (alert.userId !== activeProfileUserId) continue;
       if (
         alert.announcementId &&
-        (pendingAnnouncementIds.has(alert.announcementId) ||
+        (selfDispatchedAnnouncementIdsRef.current.has(alert.announcementId) ||
+          pendingAnnouncementIds.has(alert.announcementId) ||
           seen.has(`ann-id:${alert.announcementId}`) ||
           announcements.some((a) => a.id === alert.announcementId))
       ) {
@@ -4740,9 +4737,9 @@ export default function App() {
                 ? 'High'
                 : 'Normal',
           receivedAt: alert.createdAt,
-          actionLabel: 'Open Center',
+          actionLabel: activeRole === 'Super Admin' ? 'Open Center' : 'Open Notice',
           actionRoute: 'inbox',
-          targetId: `cloud-alert:${alert.id}`,
+          targetId: alert.announcementId || `cloud-alert:${alert.id}`,
         },
       });
     }
@@ -4751,13 +4748,17 @@ export default function App() {
 
     for (const item of incoming) {
       seen.add(item.key);
-      if (item.key.startsWith('ann:') && item.toast.targetId) {
+      if (
+        item.toast.targetId &&
+        (item.key.startsWith('ann:') || item.key.startsWith('alert:')) &&
+        !item.toast.targetId.startsWith('cloud-alert:')
+      ) {
         seen.add(`ann-id:${item.toast.targetId}`);
       }
     }
 
     const dedupedIncoming: typeof incoming = [];
-    const batchSignatures = new Set<string>();
+    const batchSignatures = seenToastSignaturesRef.current;
     for (const item of incoming) {
       const sig = `${item.toast.eventType}::${item.toast.title.trim()}::${item.toast.message.trim()}`;
       if (batchSignatures.has(sig)) continue;
@@ -4817,6 +4818,25 @@ export default function App() {
     showLoginPage,
     staffNotificationAlerts,
   ]);
+
+  // Enforce strict Organizer vs Super Admin route boundary
+  useEffect(() => {
+    if (mode !== 'organizer' || activeRole === 'Super Admin') return;
+    const superAdminOnlyRoutes: AppRoute[] = [
+      'inbox',
+      'super-admin-users',
+      'audit-logs',
+      'activity-logs',
+      'rooms',
+      'system-settings',
+      'integrations',
+      'security-settings',
+      'system-health',
+    ];
+    if (superAdminOnlyRoutes.includes(activeRoute)) {
+      setActiveRoute('dashboard');
+    }
+  }, [activeRole, activeRoute, mode]);
 
   const presenceUser = useMemo(
     () =>
@@ -5218,7 +5238,6 @@ export default function App() {
       }
     }
 
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((a) =>
         a.id === id
@@ -5299,7 +5318,6 @@ export default function App() {
       }
     }
 
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((a) =>
         a.id === id
@@ -5378,7 +5396,6 @@ export default function App() {
       }
     }
 
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) => prev.filter((a) => a.id !== id));
     setDeliveries((prev) => prev.filter((d) => d.announcementId !== id));
     setActivityFeed((prev) => prev.filter((entry) => entry.announcementId !== id));
@@ -5458,7 +5475,6 @@ export default function App() {
     }
 
     if (succeededIds.size > 0) {
-      skipNextAnnouncementSyncRef.current = true;
       setAnnouncements((prev) => prev.filter((a) => !succeededIds.has(a.id)));
       setDeliveries((prev) =>
         prev.filter((d) => !succeededIds.has(d.announcementId))
@@ -5500,7 +5516,29 @@ export default function App() {
       senderRole: saved.senderRole || activeRole,
     };
 
-    skipNextAnnouncementSyncRef.current = true;
+    if (targetStatus === 'Delivered') {
+      selfDispatchedAnnouncementIdsRef.current.add(enrichedSaved.id);
+      seenNotificationKeysRef.current.add(`ann-id:${enrichedSaved.id}`);
+      seenNotificationKeysRef.current.add(
+        `ann:${enrichedSaved.id}:${enrichedSaved.publishedAt || enrichedSaved.createdAt}`
+      );
+      const evtType: NotificationSoundEventType =
+        enrichedSaved.priority === 'Emergency' || enrichedSaved.priority === 'High'
+          ? 'high_priority'
+          : enrichedSaved.type === 'Emergency Alert'
+            ? 'system_alert'
+            : enrichedSaved.type === 'General'
+              ? 'general'
+              : 'announcement';
+      const selfMsg =
+        enrichedSaved.summary ||
+        enrichedSaved.body.slice(0, 140) ||
+        `${enrichedSaved.senderName} published a new update.`;
+      seenToastSignaturesRef.current.add(
+        `${evtType}::${enrichedSaved.title.trim()}::${selfMsg.trim()}`
+      );
+    }
+
     setAnnouncements((prev) => {
       const exists = prev.some((a) => a.id === enrichedSaved.id);
       if (exists) {
@@ -5616,7 +5654,11 @@ export default function App() {
       publishedAt: nowIso,
       pendingCount: 0,
     };
-    skipNextAnnouncementSyncRef.current = true;
+    selfDispatchedAnnouncementIdsRef.current.add(updatedAnnouncement.id);
+    seenNotificationKeysRef.current.add(`ann-id:${updatedAnnouncement.id}`);
+    seenNotificationKeysRef.current.add(
+      `ann:${updatedAnnouncement.id}:${updatedAnnouncement.publishedAt || updatedAnnouncement.createdAt}`
+    );
     setAnnouncements((prev) =>
       prev.map((a) => (a.id === announcementId ? updatedAnnouncement : a))
     );
@@ -6044,8 +6086,8 @@ export default function App() {
         state,
         events
       ).catch((error: unknown) => {
-        const message =
-          error instanceof Error ? error.message : 'Unexpected Supabase error.';
+        if (isSigningOutRef.current) return;
+        const message = getSupabaseFailureMessage(error);
         showToast(`Could not sync notification actions: ${message}`);
       });
     }
@@ -6096,7 +6138,6 @@ export default function App() {
     setNotificationActionStore(nextState);
     persistCloudNotificationActions(userId, [announcementId], nextState);
 
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((ann) => {
         if (ann.id !== announcementId) return ann;
@@ -6234,7 +6275,6 @@ export default function App() {
 
     if (typeof patch.read === 'boolean') {
       const nextRead = patch.read;
-      skipNextAnnouncementSyncRef.current = true;
       setAnnouncements((previous) =>
         previous.map((announcement) => {
           if (!changedIds.has(announcement.id)) return announcement;
@@ -6354,7 +6394,6 @@ export default function App() {
         .map((announcement) => announcement.id),
       nextState
     );
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements(nextAnnouncements);
     setStaffNotificationAlerts((prev) =>
       prev.map((item) =>
@@ -6374,7 +6413,6 @@ export default function App() {
     attachmentId?: string,
     attachmentAction: 'view' | 'download' = 'download'
   ) => {
-    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((ann) => {
         if (ann.id !== announcementId) return ann;
@@ -6423,17 +6461,28 @@ export default function App() {
   ) : null;
 
   const handleSignOut = async () => {
+    isSigningOutRef.current = true;
     authActivationRequestRef.current += 1;
-    if (supabase) {
-      await rpcEndMyActiveSession().catch(() => {});
-      const { error } = await supabase.auth.signOut();
-      if (error) {
-        showToast(`Could not sign out of Supabase: ${error.message}`);
+    try {
+      if (supabase) {
+        await rpcEndMyActiveSession().catch(() => {});
+        clearAuthenticatedWorkspaceState();
+        setShowLoginPage(true);
+        const { error } = await supabase.auth.signOut();
+        if (
+          error &&
+          !error.message.toLowerCase().includes('session missing') &&
+          !error.message.toLowerCase().includes('auth session missing')
+        ) {
+          showToast(`Could not sign out of Supabase: ${error.message}`);
+        }
         return;
       }
+      clearAuthenticatedWorkspaceState();
+      setShowLoginPage(true);
+    } finally {
+      isSigningOutRef.current = false;
     }
-    clearAuthenticatedWorkspaceState();
-    setShowLoginPage(true);
   };
 
   if (!cloudAuthReady) {
@@ -6705,9 +6754,9 @@ export default function App() {
                     />
                   )}
 
-                  {activeRoute === 'inbox' && (
+                  {activeRoute === 'inbox' && activeRole === 'Super Admin' && (
                     <UserInboxPage
-                      activeRole={inboxRole}
+                      activeRole={activeRole}
                       approvalStatus={activeProfile.approvalStatus ?? 'Approved'}
                       activeUser={inboxUser}
                       announcements={activeAnnouncements}
@@ -6734,7 +6783,9 @@ export default function App() {
                         (request) => request.requesterId === inboxUser.id
                       )}
                       presenceByUserId={livePresenceMap}
-                      staffNotifications={staffNotificationAlerts}
+                      staffNotifications={staffNotificationAlerts.filter(
+                        (alert) => alert.userId === inboxUser.id
+                      )}
                       notificationRetentionDays={
                         retentionPolicies.find(
                           (p) => p.scope === 'notifications'
@@ -7275,14 +7326,28 @@ export default function App() {
                     (request) => request.requesterId === inboxUser.id
                   )}
                   presenceByUserId={livePresenceMap}
-                  staffNotifications={staffNotificationAlerts}
+                  staffNotifications={staffNotificationAlerts.filter(
+                    (alert) => alert.userId === inboxUser.id
+                  )}
                   notificationRetentionDays={
                     retentionPolicies.find((p) => p.scope === 'notifications')
                       ?.retentionDays ?? 30
                   }
-                  roleChangeLogs={profileState.roleChangeLogs ?? []}
-                  approvalLogs={profileState.approvalLogs ?? []}
-                  activityLogs={profileState.activityLogs ?? []}
+                  roleChangeLogs={
+                    activeRole === 'Super Admin'
+                      ? profileState.roleChangeLogs ?? []
+                      : []
+                  }
+                  approvalLogs={
+                    activeRole === 'Super Admin'
+                      ? profileState.approvalLogs ?? []
+                      : []
+                  }
+                  activityLogs={
+                    activeRole === 'Super Admin'
+                      ? profileState.activityLogs ?? []
+                      : []
+                  }
                   enterpriseNotificationPrefs={enterpriseNotificationPrefs}
                   onUpdateEnterpriseNotificationPrefs={
                     handleUpdateEnterpriseNotificationPrefs
@@ -7358,6 +7423,9 @@ export default function App() {
         onOpenToast={(toast) => {
           if (toast.actionRoute === 'inbox') {
             setInboxTargetNoticeId(toast.targetId ?? null);
+            if (activeRole !== 'Super Admin') {
+              setMode('inbox');
+            }
             setActiveRoute('inbox');
           } else if (
             toast.actionRoute &&
