@@ -4,12 +4,15 @@ import {
   Archive,
   BellOff,
   Building2,
+  Clock,
   Eye,
   Mail,
   Phone,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   ShieldCheck,
   Trash2,
   UserRound,
@@ -20,29 +23,44 @@ import { StatCard } from '../components/StatCard';
 import { RejectedTrashPage } from './RejectedTrashPage';
 import type {
   Announcement,
+  RecycleBinRetentionPolicy,
   RegistrationRequest,
+  RetentionDaysOption,
+  RetentionLogEntry,
+  RetentionScope,
+  StaffNotificationAlert,
   UserProfile,
   WorkspaceRole,
 } from '../types';
 import { formatDhakaDateTime } from '../utils/formatters';
+import {
+  RETENTION_OPTIONS,
+  computeRetentionCountdown,
+  formatRetentionPeriodLabel,
+} from '../utils/retentionUtils';
 
 export type RecycleBinTab =
   | 'notifications'
   | 'rejected'
   | 'deleted'
-  | 'archived';
+  | 'archived'
+  | 'retention';
 
 interface RecycleBinPageProps {
   initialTab?: RecycleBinTab;
   activeRole: WorkspaceRole;
   announcements: Announcement[];
+  personalNotifications?: StaffNotificationAlert[];
   requests: RegistrationRequest[];
   deletedProfiles: UserProfile[];
   archivedProfiles: UserProfile[];
+  retentionPolicies?: RecycleBinRetentionPolicy[];
+  retentionLogs?: RetentionLogEntry[];
   onInspectAnnouncement: (id: string) => void;
   onRestoreAnnouncement: (id: string) => void;
   onPermanentDeleteAnnouncement: (id: string) => void;
   onEmptyAnnouncementTrash: () => void;
+  onRestorePersonalNotification?: (id: string) => Promise<void> | void;
   onTrashRejectedUser: (userId: string) => Promise<string | null>;
   onRestoreTrashedRejectedUser: (userId: string) => Promise<string | null>;
   onBulkTrashRejectedUsers?: (userIds: string[]) => Promise<string | null>;
@@ -62,6 +80,11 @@ interface RecycleBinPageProps {
     userId: string,
     notes?: string
   ) => Promise<string | null>;
+  onUpdateRetentionPolicy?: (
+    scope: RetentionScope,
+    days: RetentionDaysOption
+  ) => Promise<string | null>;
+  onRunRetentionCleanup?: () => Promise<string | null>;
   onRefreshProfiles?: () => Promise<string | null>;
   onNotify?: (message: string) => void;
 }
@@ -81,13 +104,17 @@ export function RecycleBinPage({
   initialTab = 'deleted',
   activeRole,
   announcements,
+  personalNotifications = [],
   requests,
   deletedProfiles,
   archivedProfiles,
+  retentionPolicies = [],
+  retentionLogs = [],
   onInspectAnnouncement,
   onRestoreAnnouncement,
   onPermanentDeleteAnnouncement,
   onEmptyAnnouncementTrash,
+  onRestorePersonalNotification,
   onTrashRejectedUser,
   onRestoreTrashedRejectedUser,
   onBulkTrashRejectedUsers,
@@ -96,6 +123,8 @@ export function RecycleBinPage({
   onRestoreLifecycleUser,
   onPermanentDeleteUser,
   onMoveArchivedToDeleted,
+  onUpdateRetentionPolicy,
+  onRunRetentionCleanup,
   onRefreshProfiles,
   onNotify,
 }: RecycleBinPageProps) {
@@ -103,6 +132,11 @@ export function RecycleBinPage({
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [savingScope, setSavingScope] = useState<RetentionScope | null>(null);
+  const [runningCleanup, setRunningCleanup] = useState(false);
+  const [retentionLogFilter, setRetentionLogFilter] = useState<
+    'all' | 'cleanup' | 'restore' | 'policy_updated'
+  >('all');
   const [detailProfile, setDetailProfile] = useState<UserProfile | null>(null);
   const [permanentTarget, setPermanentTarget] = useState<UserProfile | null>(
     null
@@ -119,6 +153,24 @@ export function RecycleBinPage({
   }, [initialTab]);
 
   const isSuperAdmin = activeRole === 'Super Admin';
+
+  const retentionDaysByScope = useMemo(() => {
+    const map: Record<RetentionScope, RetentionDaysOption> = {
+      notifications: 30,
+      announcements: 30,
+      users: 30,
+      requests: 30,
+    };
+    for (const p of retentionPolicies) {
+      map[p.scope] = p.retentionDays;
+    }
+    return map;
+  }, [retentionPolicies]);
+
+  const trashedPersonalNotifications = useMemo(
+    () => personalNotifications.filter((item) => Boolean(item.isDeleted)),
+    [personalNotifications]
+  );
 
   const trashedNotices = useMemo(
     () => announcements.filter((item) => Boolean(item.trashedAt)),
@@ -240,8 +292,56 @@ export function RecycleBinPage({
     }
   };
 
+  const filteredRetentionLogs = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return retentionLogs.filter((entry) => {
+      if (retentionLogFilter !== 'all' && entry.logType !== retentionLogFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return [
+        entry.logType,
+        entry.scope,
+        entry.targetLabel,
+        entry.actorName,
+        entry.details,
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [query, retentionLogFilter, retentionLogs]);
+
+  const handlePolicyChange = async (
+    scope: RetentionScope,
+    rawVal: string
+  ) => {
+    if (!onUpdateRetentionPolicy || !isSuperAdmin) return;
+    const days: RetentionDaysOption =
+      rawVal === 'never' ? null : (Number(rawVal) as RetentionDaysOption);
+    setSavingScope(scope);
+    try {
+      const err = await onUpdateRetentionPolicy(scope, days);
+      if (err) onNotify?.(err);
+    } finally {
+      setSavingScope(null);
+    }
+  };
+
+  const handleRunCleanupNow = async () => {
+    if (!onRunRetentionCleanup || !isSuperAdmin || runningCleanup) return;
+    setRunningCleanup(true);
+    try {
+      const err = await onRunRetentionCleanup();
+      if (err) onNotify?.(err);
+    } finally {
+      setRunningCleanup(false);
+    }
+  };
+
   const totalItems =
     trashedNotices.length +
+    trashedPersonalNotifications.length +
     trashedRejectedCount +
     deletedProfiles.length +
     archivedProfiles.length;
@@ -326,23 +426,28 @@ export function RecycleBinPage({
         {[
           {
             id: 'notifications' as const,
-            label: 'Notifications',
-            count: trashedNotices.length,
+            label: 'Notices & Notifications',
+            count: trashedNotices.length + trashedPersonalNotifications.length,
           },
           {
             id: 'rejected' as const,
-            label: 'Rejected Applications',
+            label: 'Rejected Requests',
             count: trashedRejectedCount,
           },
           {
             id: 'deleted' as const,
-            label: 'Deleted Items',
+            label: 'Deleted Users',
             count: deletedProfiles.length,
           },
           {
             id: 'archived' as const,
-            label: 'Archived Items',
+            label: 'Archived Users',
             count: archivedProfiles.length,
+          },
+          {
+            id: 'retention' as const,
+            label: 'Retention Policy & Logs',
+            count: retentionLogs.length,
           },
         ].map((tab) => {
           const selected = activeTab === tab.id;
@@ -429,65 +534,154 @@ export function RecycleBinPage({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[780px] text-left">
+              <table className="w-full min-w-[860px] text-left">
                 <thead className="bg-emerald-50/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-900/65 dark:bg-emerald-950/30 dark:text-emerald-200/65">
                   <tr>
                     <th className="px-4 py-3">Announcement</th>
                     <th className="px-4 py-3">Category</th>
                     <th className="px-4 py-3">Sender</th>
                     <th className="px-4 py-3">Trashed At</th>
+                    <th className="px-4 py-3">Retention</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
-                  {filteredNotices.map((notice) => (
-                    <tr
-                      key={notice.id}
-                      className="text-xs text-emerald-950 dark:text-emerald-50"
-                    >
-                      <td className="px-4 py-3.5">
-                        <p className="font-semibold">{notice.title}</p>
-                        <p className="mt-0.5 line-clamp-1 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
-                          {notice.summary}
-                        </p>
-                      </td>
-                      <td className="px-4 py-3.5">{notice.category}</td>
-                      <td className="px-4 py-3.5">{notice.senderName}</td>
-                      <td className="px-4 py-3.5 tabular-nums text-emerald-900/70 dark:text-emerald-300/70">
-                        {formatDhakaDateTime(notice.trashedAt ?? notice.updatedAt)}
-                      </td>
-                      <td className="px-4 py-3.5">
-                        <div className="flex justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onInspectAnnouncement(notice.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 px-2.5 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/40"
-                          >
-                            <Eye className="h-3.5 w-3.5" />
-                            Inspect
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onRestoreAnnouncement(notice.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-600"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            Restore
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setNoticePermanentTarget(notice)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete Forever
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredNotices.map((notice) => {
+                    const countdown = computeRetentionCountdown(
+                      notice.trashedAt ?? notice.updatedAt,
+                      retentionDaysByScope.announcements
+                    );
+                    return (
+                      <tr
+                        key={notice.id}
+                        className="text-xs text-emerald-950 dark:text-emerald-50"
+                      >
+                        <td className="px-4 py-3.5">
+                          <p className="font-semibold">{notice.title}</p>
+                          <p className="mt-0.5 line-clamp-1 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                            {notice.summary}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3.5">{notice.category}</td>
+                        <td className="px-4 py-3.5">{notice.senderName}</td>
+                        <td className="px-4 py-3.5 tabular-nums text-emerald-900/70 dark:text-emerald-300/70">
+                          {formatDhakaDateTime(notice.trashedAt ?? notice.updatedAt)}
+                        </td>
+                        <td
+                          className={`px-4 py-3.5 text-[11px] font-medium tabular-nums ${
+                            countdown.isExpiringSoon
+                              ? 'text-red-700 dark:text-red-300'
+                              : 'text-emerald-900/70 dark:text-emerald-200/75'
+                          }`}
+                        >
+                          {countdown.label}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onInspectAnnouncement(notice.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 px-2.5 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/40"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              Inspect
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRestoreAnnouncement(notice.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-600"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Restore
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setNoticePermanentTarget(notice)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete Forever
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {trashedPersonalNotifications.length > 0 && (
+            <div className="border-t border-emerald-100 dark:border-emerald-800/60">
+              <div className="bg-emerald-50/50 px-4 py-3 dark:bg-emerald-950/30">
+                <h3 className="font-display text-xs font-bold text-emerald-950 dark:text-emerald-50">
+                  Deleted Personal Notifications ({trashedPersonalNotifications.length})
+                </h3>
+                <p className="mt-0.5 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                  Soft-deleted user notifications automatically retained for{' '}
+                  {formatRetentionPeriodLabel(retentionDaysByScope.notifications)}.
+                </p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[780px] text-left">
+                  <thead className="bg-emerald-50/40 text-[10px] font-semibold uppercase tracking-wide text-emerald-900/65 dark:bg-emerald-950/20 dark:text-emerald-200/65">
+                    <tr>
+                      <th className="px-4 py-2.5">Notification</th>
+                      <th className="px-4 py-2.5">Category</th>
+                      <th className="px-4 py-2.5">Deleted At</th>
+                      <th className="px-4 py-2.5">Retention</th>
+                      <th className="px-4 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
+                    {trashedPersonalNotifications.map((item) => {
+                      const countdown = computeRetentionCountdown(
+                        item.deletedAt ?? item.createdAt,
+                        retentionDaysByScope.notifications
+                      );
+                      return (
+                        <tr
+                          key={item.id}
+                          className="text-xs text-emerald-950 dark:text-emerald-50"
+                        >
+                          <td className="px-4 py-3">
+                            <p className="font-semibold">{item.title}</p>
+                            <p className="mt-0.5 line-clamp-1 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                              {item.body}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3">{item.category || 'Announcement'}</td>
+                          <td className="px-4 py-3 tabular-nums text-emerald-900/70 dark:text-emerald-300/70">
+                            {formatDhakaDateTime(item.deletedAt ?? item.createdAt)}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-[11px] font-medium tabular-nums ${
+                              countdown.isExpiringSoon
+                                ? 'text-red-700 dark:text-red-300'
+                                : 'text-emerald-900/70 dark:text-emerald-200/75'
+                            }`}
+                          >
+                            {countdown.label}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            {onRestorePersonalNotification && (
+                              <button
+                                type="button"
+                                onClick={() => void onRestorePersonalNotification(item.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Restore
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </section>
@@ -498,6 +692,7 @@ export function RecycleBinPage({
         (isSuperAdmin ? (
           <RejectedTrashPage
             requests={requests}
+            retentionDays={retentionDaysByScope.requests}
             onTrashRejectedUser={onTrashRejectedUser}
             onRestoreTrashedUser={onRestoreTrashedRejectedUser}
             onBulkTrashRejectedUsers={onBulkTrashRejectedUsers}
@@ -563,19 +758,24 @@ export function RecycleBinPage({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[920px] text-left">
+              <table className="w-full min-w-[980px] text-left">
                 <thead className="bg-emerald-50/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-900/65 dark:bg-emerald-950/30 dark:text-emerald-200/65">
                   <tr>
                     <th className="px-4 py-3">Deleted User</th>
                     <th className="px-4 py-3">Role</th>
                     <th className="px-4 py-3">Deleted By</th>
                     <th className="px-4 py-3">Deletion Time</th>
+                    <th className="px-4 py-3">Retention Policy</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
                   {filteredDeletedProfiles.map((profile) => {
                     const rowBusy = busyId === profile.userId;
+                    const countdown = computeRetentionCountdown(
+                      profile.deletedAt,
+                      retentionDaysByScope.users
+                    );
                     return (
                       <tr
                         key={profile.userId}
@@ -593,6 +793,15 @@ export function RecycleBinPage({
                         </td>
                         <td className="px-4 py-3.5 tabular-nums text-emerald-900/70 dark:text-emerald-300/70">
                           {formatDhaka(profile.deletedAt)}
+                        </td>
+                        <td
+                          className={`px-4 py-3.5 text-[11px] font-medium tabular-nums ${
+                            countdown.isExpiringSoon
+                              ? 'text-red-700 dark:text-red-300'
+                              : 'text-emerald-900/70 dark:text-emerald-200/75'
+                          }`}
+                        >
+                          {countdown.label}
                         </td>
                         <td className="px-4 py-3.5">
                           <div className="flex justify-end gap-1.5 whitespace-nowrap">
@@ -762,6 +971,228 @@ export function RecycleBinPage({
             </div>
           )}
         </section>
+      )}
+
+      {/* Tab 5: Retention Policy & Automated Cleanup Logs */}
+      {activeTab === 'retention' && (
+        <div className="space-y-4">
+          <section className="rounded-xl border border-emerald-200/70 bg-white p-5 dark:border-emerald-800/60 dark:bg-[#061D15]">
+            <div className="flex flex-col gap-3 border-b border-emerald-100 pb-4 dark:border-emerald-800/60 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Settings className="h-4 w-4 text-emerald-700 dark:text-emerald-300" />
+                  <h2 className="font-display text-sm font-bold text-emerald-950 dark:text-emerald-50">
+                    Enterprise Retention Policies
+                  </h2>
+                </div>
+                <p className="mt-1 text-xs text-emerald-900/65 dark:text-emerald-300/70">
+                  Configure how long soft-deleted records stay in the Recycle Bin before automatic permanent deletion.
+                </p>
+              </div>
+              {isSuperAdmin && onRunRetentionCleanup && (
+                <button
+                  type="button"
+                  disabled={runningCleanup}
+                  onClick={() => void handleRunCleanupNow()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#042419] px-3.5 text-xs font-semibold text-white hover:bg-emerald-900 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-500 whitespace-nowrap shrink-0"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {runningCleanup
+                    ? 'Running Retention Sweep…'
+                    : 'Run Retention Cleanup Now'}
+                </button>
+              )}
+            </div>
+
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {(
+                [
+                  {
+                    scope: 'notifications' as const,
+                    title: 'Deleted Notifications',
+                    desc: 'Personal inbox & notification trash items',
+                  },
+                  {
+                    scope: 'announcements' as const,
+                    title: 'Deleted Announcements',
+                    desc: 'Soft-deleted portal notices & broadcasts',
+                  },
+                  {
+                    scope: 'users' as const,
+                    title: 'Deleted Users',
+                    desc: 'Soft-deleted profiles & auth records',
+                  },
+                  {
+                    scope: 'requests' as const,
+                    title: 'Deleted Requests',
+                    desc: 'Trashed rejected registration requests',
+                  },
+                ] as const
+              ).map((item) => {
+                const currentPolicy = retentionPolicies.find(
+                  (p) => p.scope === item.scope
+                );
+                const currentDays = retentionDaysByScope[item.scope];
+                const selectVal =
+                  currentDays === null ? 'never' : String(currentDays);
+                return (
+                  <div
+                    key={item.scope}
+                    className="flex flex-col justify-between rounded-xl border border-emerald-200/70 bg-emerald-50/30 p-3.5 dark:border-emerald-800/60 dark:bg-[#041811]"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-emerald-950 dark:text-emerald-50">
+                          {item.title}
+                        </span>
+                        <Clock className="h-3.5 w-3.5 text-emerald-700/70 dark:text-emerald-300/70 shrink-0" />
+                      </div>
+                      <p className="mt-1 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                        {item.desc}
+                      </p>
+                    </div>
+                    <div className="mt-3 pt-3 border-t border-emerald-200/60 dark:border-emerald-800/50 space-y-1.5">
+                      <label className="block text-[11px] font-semibold text-emerald-950 dark:text-emerald-100">
+                        Auto-delete after
+                        <select
+                          aria-label={`${item.title} retention period`}
+                          disabled={
+                            !isSuperAdmin ||
+                            !onUpdateRetentionPolicy ||
+                            savingScope === item.scope
+                          }
+                          value={selectVal}
+                          onChange={(e) =>
+                            void handlePolicyChange(item.scope, e.target.value)
+                          }
+                          className="mt-1 h-9 w-full rounded-lg border border-emerald-200 bg-white px-2.5 text-xs font-medium text-emerald-950 outline-none focus:border-emerald-600 disabled:opacity-60 dark:border-emerald-800/70 dark:bg-[#061D15] dark:text-emerald-50"
+                        >
+                          {RETENTION_OPTIONS.map((opt) => (
+                            <option
+                              key={opt.value === null ? 'never' : opt.value}
+                              value={
+                                opt.value === null ? 'never' : String(opt.value)
+                              }
+                            >
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {currentPolicy?.updatedByName && (
+                        <p className="text-[10px] text-emerald-900/55 dark:text-emerald-300/60 truncate">
+                          Updated by {currentPolicy.updatedByName}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="overflow-hidden rounded-xl border border-emerald-200/70 bg-white dark:border-emerald-800/60 dark:bg-[#061D15]">
+            <div className="flex flex-col gap-3 border-b border-emerald-100 p-4 dark:border-emerald-800/60 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h2 className="font-display text-sm font-bold text-emerald-950 dark:text-emerald-50">
+                  Retention, Cleanup &amp; Restore Logs
+                </h2>
+                <p className="mt-0.5 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                  {isSuperAdmin
+                    ? 'Audit history of automated cleanup runs, item restorations, and retention policy changes.'
+                    : 'Retention cleanup and policy audit logs are visible to Super Admins.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    { id: 'all', label: 'All Logs' },
+                    { id: 'cleanup', label: 'Cleanup Logs' },
+                    { id: 'restore', label: 'Restore Logs' },
+                    { id: 'policy_updated', label: 'Policy Changes' },
+                  ] as const
+                ).map((filterItem) => (
+                  <button
+                    key={filterItem.id}
+                    type="button"
+                    onClick={() => setRetentionLogFilter(filterItem.id)}
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      retentionLogFilter === filterItem.id
+                        ? 'bg-[#042419] text-white dark:bg-emerald-700'
+                        : 'bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-200'
+                    }`}
+                  >
+                    {filterItem.label}
+                  </button>
+                ))}
+                <label className="relative block">
+                  <span className="sr-only">Search retention logs</span>
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-emerald-800/45 dark:text-emerald-200/45" />
+                  <input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Filter retention logs…"
+                    className="h-9 w-56 rounded-lg border border-emerald-200 bg-white pl-8 pr-3 text-xs text-emerald-950 outline-none focus:border-emerald-600 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {!isSuperAdmin ? (
+              <div className="px-6 py-12 text-center text-xs text-emerald-900/65 dark:text-emerald-300/70">
+                Super Admin access is required to inspect retention cleanup &amp; policy logs.
+              </div>
+            ) : filteredRetentionLogs.length === 0 ? (
+              <div className="px-6 py-12 text-center text-xs text-emerald-900/60 dark:text-emerald-300/65">
+                No retention cleanup or restore events recorded yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[860px] text-left">
+                  <thead className="bg-emerald-50/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-900/65 dark:bg-emerald-950/30 dark:text-emerald-200/65">
+                    <tr>
+                      <th className="px-4 py-3">Timestamp (GMT+6)</th>
+                      <th className="px-4 py-3">Event Type</th>
+                      <th className="px-4 py-3">Scope</th>
+                      <th className="px-4 py-3">Target</th>
+                      <th className="px-4 py-3">Actor</th>
+                      <th className="px-4 py-3">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
+                    {filteredRetentionLogs.slice(0, 150).map((entry) => (
+                      <tr
+                        key={entry.id}
+                        className="text-xs text-emerald-950 dark:text-emerald-50"
+                      >
+                        <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] tabular-nums text-emerald-900/70 dark:text-emerald-300/70">
+                          {formatDhaka(entry.createdAt)}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap font-semibold capitalize">
+                          {entry.logType.replace('_', ' ')}
+                        </td>
+                        <td className="px-4 py-3 capitalize">{entry.scope}</td>
+                        <td className="px-4 py-3 font-medium">
+                          {entry.targetLabel || '—'}
+                        </td>
+                        <td className="px-4 py-3">{entry.actorName}</td>
+                        <td className="px-4 py-3 text-emerald-900/75 dark:text-emerald-200/75">
+                          {entry.details}
+                          {entry.itemsPurged > 0 && (
+                            <span className="ml-1.5 font-mono font-semibold text-red-700 dark:text-red-300 tabular-nums">
+                              ({entry.itemsPurged} purged)
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* User Detail Modal */}

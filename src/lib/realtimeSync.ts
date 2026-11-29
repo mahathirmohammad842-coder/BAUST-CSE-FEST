@@ -28,6 +28,7 @@ export type WorkspaceSyncDomain =
   | 'ops'
   | 'notifications'
   | 'notification_prefs'
+  | 'retention'
   | 'role_promoted'
   | 'all';
 
@@ -79,6 +80,11 @@ export function broadcastWorkspaceSync(
       queryKey: ['baust', 'notification_prefs'],
     });
   }
+  if (domain === 'all' || domain === 'retention') {
+    void queryClient.invalidateQueries({
+      queryKey: ['baust', 'retention'],
+    });
+  }
 
   if (!supabase || !activeSyncChannel) return;
   void activeSyncChannel
@@ -103,6 +109,7 @@ interface UseRealtimeWorkspaceSyncOptions {
   onOpsChanged: () => void;
   onNotificationsChanged: () => void;
   onNotificationPrefsChanged?: () => void;
+  onRetentionChanged?: () => void;
   onRolePromoted?: (targetUserId?: string) => void;
 }
 
@@ -117,6 +124,7 @@ export function useRealtimeWorkspaceSync({
   onOpsChanged,
   onNotificationsChanged,
   onNotificationPrefsChanged,
+  onRetentionChanged,
   onRolePromoted,
 }: UseRealtimeWorkspaceSyncOptions): { isRealtimeConnected: boolean } {
   const [isRealtimeConnected, setIsRealtimeConnected] = useState(false);
@@ -130,6 +138,7 @@ export function useRealtimeWorkspaceSync({
     onOpsChanged,
     onNotificationsChanged,
     onNotificationPrefsChanged,
+    onRetentionChanged,
     onRolePromoted,
   });
   callbacksRef.current = {
@@ -141,6 +150,7 @@ export function useRealtimeWorkspaceSync({
     onOpsChanged,
     onNotificationsChanged,
     onNotificationPrefsChanged,
+    onRetentionChanged,
     onRolePromoted,
   };
 
@@ -203,6 +213,12 @@ export function useRealtimeWorkspaceSync({
             queryKey: ['baust', 'notification_prefs'],
           });
           callbacksRef.current.onNotificationPrefsChanged?.();
+        }
+        if (domain === 'retention' || domain === 'all') {
+          void queryClient.invalidateQueries({
+            queryKey: ['baust', 'retention'],
+          });
+          callbacksRef.current.onRetentionChanged?.();
         }
       }, 120);
     };
@@ -323,6 +339,26 @@ export function useRealtimeWorkspaceSync({
           () => triggerDebounced('profiles')
         );
       }
+
+      channel
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'recycle_bin_retention_policies',
+          },
+          () => triggerDebounced('retention')
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'recycle_bin_retention_logs',
+          },
+          () => triggerDebounced('retention')
+        );
     }
 
     activeSyncChannel = channel;

@@ -1,67 +1,79 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  Award,
+  Bell,
   BellRing,
-  Bookmark,
-  Building2,
+  Calendar,
   Check,
   CheckCheck,
   Clock,
   Copy,
   Download,
   ExternalLink,
-  FileDown,
   HelpCircle,
   History,
   Inbox,
   Mail,
   MailOpen,
   MapPin,
+  Megaphone,
   MessageSquare,
+  Monitor,
   Pin,
-  Printer,
-  Moon,
-  Paperclip,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   Send,
-  Share2,
-  ShieldAlert,
-  SlidersHorizontal,
+  Settings2,
+  ShieldCheck,
   Star,
   Tag,
   Trash2,
-  Trophy,
+  UserCheck,
+  Volume2,
   X,
 } from 'lucide-react';
 import { PriorityBadge } from '../components/Badge';
 import { ChannelPill } from '../components/ChannelPill';
 import { EmptyState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
+import { NotificationPreferencesPanel } from '../components/NotificationPreferencesPanel';
 import {
   ALL_CHANNELS,
   ALL_NOTIFICATION_TYPES,
   BAUST_ROOMS,
 } from '../data/mockData';
 import type {
+  ActivityLogEntry,
   Announcement,
+  ApprovalLog,
   ApprovalStatus,
+  EnterpriseNotificationCategory,
+  EnterpriseNotificationFilter,
+  EnterpriseNotificationPreferences,
   EventInfoRequest,
   IncidentReport,
   IncidentSeverity,
   NotificationChannel,
+  NotificationSoundEventType,
   NotificationType,
   OrganizerContact,
   OrganizerMessageThread,
   PresenceUserEntry,
+  RetentionDaysOption,
+  RoleChangeLog,
   RoomRecord,
+  StaffNotificationAlert,
   SystemUser,
   UserPreferenceMatrix,
   WorkspaceRole,
 } from '../types';
+import { DEFAULT_ENTERPRISE_NOTIFICATION_PREFS } from '../lib/notificationSound';
 import type {
   NotificationActionEvent,
   NotificationActionName,
@@ -75,6 +87,7 @@ import {
   isAnnouncementVisibleToRole,
 } from '../utils/formatters';
 import { getAttachmentsForChannel } from '../utils/attachmentUtils';
+import { computeRetentionCountdown } from '../utils/retentionUtils';
 
 interface UserInboxPageProps {
   activeRole: WorkspaceRole;
@@ -91,6 +104,21 @@ interface UserInboxPageProps {
   incidentReports?: IncidentReport[];
   infoRequests?: EventInfoRequest[];
   presenceByUserId?: Record<string, PresenceUserEntry>;
+  staffNotifications?: StaffNotificationAlert[];
+  notificationRetentionDays?: RetentionDaysOption;
+  roleChangeLogs?: RoleChangeLog[];
+  approvalLogs?: ApprovalLog[];
+  activityLogs?: ActivityLogEntry[];
+  enterpriseNotificationPrefs?: EnterpriseNotificationPreferences;
+  onUpdateEnterpriseNotificationPrefs?: (
+    next: EnterpriseNotificationPreferences
+  ) => void;
+  onTestNotificationToast?: (eventType: NotificationSoundEventType) => void;
+  onUpdateStaffNotificationState?: (
+    notificationId: string,
+    patch: { isRead?: boolean; isArchived?: boolean; isDeleted?: boolean }
+  ) => Promise<void> | void;
+  onNotify?: (message: string) => void;
   onSendOrganizerMessage?: (
     recipientId: string | null,
     subject: string,
@@ -141,24 +169,59 @@ interface UserInboxPageProps {
   ) => void;
 }
 
-type InboxFilterPill =
-  | 'all'
-  | 'unread'
-  | 'starred'
-  | 'saved'
-  | 'pinned'
-  | 'archived'
-  | 'high-priority'
-  | 'emergency'
-  | 'my-department'
-  | 'my-events'
-  | 'snoozed'
-  | 'recently-viewed'
-  | 'frequently-accessed'
-  | 'history'
-  | 'schedule-rooms'
-  | 'competitions'
-  | 'trash';
+type UnifiedCategoryFilter = 'All' | EnterpriseNotificationCategory;
+
+interface UnifiedNotificationItem {
+  id: string;
+  sourceKind: 'announcement' | 'cloud-alert' | 'event-feed';
+  title: string;
+  body: string;
+  summary: string;
+  category: EnterpriseNotificationCategory;
+  senderName: string;
+  senderRole?: string;
+  priority: 'Emergency' | 'High' | 'Normal' | 'Low';
+  channel: string;
+  createdAt: string;
+  isRead: boolean;
+  isArchived: boolean;
+  archivedAt: string | null;
+  isDeleted: boolean;
+  deletedAt: string | null;
+  isStarred: boolean;
+  isSaved: boolean;
+  isPinned: boolean;
+  announcement?: Announcement;
+  cloudAlert?: StaffNotificationAlert;
+  stateKey: string;
+  metadata?: { label: string; value: string }[];
+  actionRouteHint?: string;
+}
+
+const ALL_CATEGORIES: {
+  id: UnifiedCategoryFilter;
+  label: string;
+  icon: typeof Bell;
+}[] = [
+  { id: 'All', label: 'All Categories', icon: Inbox },
+  { id: 'System', label: 'System', icon: Monitor },
+  { id: 'Announcement', label: 'Announcement', icon: Megaphone },
+  { id: 'Approval', label: 'Approval', icon: UserCheck },
+  { id: 'Role Changes', label: 'Role Changes', icon: Award },
+  { id: 'Events', label: 'Events', icon: Calendar },
+  { id: 'Messages', label: 'Messages', icon: MessageSquare },
+  { id: 'Security', label: 'Security', icon: ShieldCheck },
+  { id: 'Alerts', label: 'Alerts', icon: AlertTriangle },
+];
+
+const FILTER_TABS: EnterpriseNotificationFilter[] = [
+  'All',
+  'Unread',
+  'Read',
+  'High Priority',
+  'Archived',
+  'Trash',
+];
 
 const MAX_RECENT_SEARCHES = 5;
 
@@ -190,12 +253,77 @@ function saveRecentSearches(role: WorkspaceRole, queries: string[]) {
   }
 }
 
-function toLocalDateTimeValue(value?: string | null) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 16);
+function mapAnnouncementCategory(
+  notice: Announcement
+): EnterpriseNotificationCategory {
+  if (notice.type === 'Emergency Alert') return 'Alerts';
+  if (
+    notice.type === 'Schedule / Room Change' ||
+    notice.type === 'Competition Update' ||
+    notice.type === 'Ceremony'
+  ) {
+    return 'Events';
+  }
+  const catLower = `${notice.category} ${notice.title}`.toLowerCase();
+  if (
+    catLower.includes('security') ||
+    catLower.includes('password') ||
+    catLower.includes('access')
+  ) {
+    return 'Security';
+  }
+  if (catLower.includes('system') || catLower.includes('maintenance')) {
+    return 'System';
+  }
+  return 'Announcement';
+}
+
+function normalizeCloudAlertCategory(
+  raw?: string,
+  title?: string,
+  priority?: string
+): EnterpriseNotificationCategory {
+  const val = (raw ?? '').trim().toLowerCase();
+  const titleLower = (title ?? '').toLowerCase();
+  if (val === 'system' || titleLower.includes('system')) return 'System';
+  if (val === 'approval' || val === 'approvals' || titleLower.includes('approv'))
+    return 'Approval';
+  if (val === 'role changes' || val === 'role' || titleLower.includes('role'))
+    return 'Role Changes';
+  if (val === 'events' || val === 'event' || titleLower.includes('schedule'))
+    return 'Events';
+  if (val === 'messages' || val === 'message' || titleLower.includes('message'))
+    return 'Messages';
+  if (val === 'security' || titleLower.includes('security')) return 'Security';
+  if (
+    val === 'alerts' ||
+    val === 'alert' ||
+    priority === 'Emergency' ||
+    titleLower.includes('emergency') ||
+    titleLower.includes('incident')
+  ) {
+    return 'Alerts';
+  }
+  return 'Announcement';
+}
+
+function normalizePriority(
+  raw?: string
+): 'Emergency' | 'High' | 'Normal' | 'Low' {
+  if (raw === 'Emergency') return 'Emergency';
+  if (raw === 'High') return 'High';
+  if (raw === 'Low') return 'Low';
+  return 'Normal';
+}
+
+function toIsoDateKey(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const d = new Date(ms);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 export function UserInboxPage({
@@ -213,6 +341,16 @@ export function UserInboxPage({
   incidentReports = [],
   infoRequests = [],
   presenceByUserId = {},
+  staffNotifications = [],
+  notificationRetentionDays = 30,
+  roleChangeLogs = [],
+  approvalLogs = [],
+  activityLogs = [],
+  enterpriseNotificationPrefs = DEFAULT_ENTERPRISE_NOTIFICATION_PREFS,
+  onUpdateEnterpriseNotificationPrefs,
+  onTestNotificationToast,
+  onUpdateStaffNotificationState,
+  onNotify,
   onSendOrganizerMessage,
   onReplyOrganizerMessage,
   onSubmitIncident,
@@ -227,127 +365,89 @@ export function UserInboxPage({
   onRecordNotificationReadTime,
   onTrackClick,
 }: UserInboxPageProps) {
-  const [filterPill, setFilterPill] = useState<InboxFilterPill>('all');
+  const isSuperAdmin = activeRole === 'Super Admin';
+
+  // Filters & Navigation State
+  const [selectedCategory, setSelectedCategory] =
+    useState<UnifiedCategoryFilter>('All');
+  const [activeFilter, setActiveFilter] =
+    useState<EnterpriseNotificationFilter>('All');
   const [searchQuery, setSearchQuery] = useState('');
+  const [dateFilter, setDateFilter] = useState('');
   const [recentSearches, setRecentSearches] = useState<string[]>(() =>
     loadRecentSearches(activeRole)
   );
-  const [isSearchFocused, setIsSearchFocused] = useState(false);
-  const searchContainerRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const [selectedNoticeId, setSelectedNoticeId] = useState<string | null>(null);
-  const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const [selectedNotificationIds, setSelectedNotificationIds] = useState<string[]>([]);
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [labelFilter, setLabelFilter] = useState('');
-  const [labelDraft, setLabelDraft] = useState('');
-  const [draftResponse, setDraftResponse] = useState('');
-  const [snoozeChoice, setSnoozeChoice] = useState('1h');
-  const [customSnooze, setCustomSnooze] = useState('');
-  const [followUpDueAt, setFollowUpDueAt] = useState('');
-  const [reminderTime, setReminderTime] = useState(Date.now());
-  const [preferencesOpen, setPreferencesOpen] = useState(false);
-  const [prefsSavedBanner, setPrefsSavedBanner] = useState(false);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(
+    initialSelectedNoticeId
+  );
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
+  // Panels & Modals
+  const [prefsDrawerOpen, setPrefsDrawerOpen] = useState(false);
+  const [prefsTab, setPrefsTab] = useState<'channels' | 'sound' | 'matrix'>(
+    'channels'
+  );
+  const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
+  const [labelInput, setLabelInput] = useState('');
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Quick Actions Menu & Modals
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const quickMenuRef = useRef<HTMLDivElement | null>(null);
   const [activeQuickModal, setActiveQuickModal] = useState<
     'incident' | 'info' | 'organizer' | 'support-history' | null
   >(null);
   const [supportTab, setSupportTab] = useState<
     'messages' | 'incidents' | 'info'
   >('messages');
-  const quickMenuRef = useRef<HTMLDivElement>(null);
 
   const roomOptions = useMemo(() => {
-    const active = rooms.filter((r) => r.isActive).map((r) => r.name);
-    return active.length > 0 ? active : BAUST_ROOMS;
+    const dynamicNames = rooms.map((r) => r.name).filter(Boolean);
+    return dynamicNames.length > 0 ? dynamicNames : BAUST_ROOMS;
   }, [rooms]);
 
   const [incidentType, setIncidentType] = useState('Lab / Hardware Issue');
   const [incidentRoom, setIncidentRoom] = useState(
-    activeUser.assignedRoom || roomOptions[0] || ''
+    () => roomOptions[0] ?? 'CSE Lab 302'
   );
   const [incidentSeverity, setIncidentSeverity] =
     useState<IncidentSeverity>('Medium');
   const [incidentDetails, setIncidentDetails] = useState('');
   const [infoTopic, setInfoTopic] = useState('Competition Rules & Timing');
   const [infoQuestion, setInfoQuestion] = useState('');
-  const [selectedOrganizerId, setSelectedOrganizerId] = useState<string>('');
+  const [selectedOrganizerId, setSelectedOrganizerId] = useState('');
   const [organizerSubject, setOrganizerSubject] = useState('');
   const [organizerMessage, setOrganizerMessage] = useState('');
-  const [quickSubmitting, setQuickSubmitting] = useState(false);
-  const [quickError, setQuickError] = useState<string | null>(null);
   const [threadReplyDrafts, setThreadReplyDrafts] = useState<
     Record<string, string>
   >({});
-  const readSessionRef = useRef<{ notificationId: string; startedAt: number } | null>(null);
-  const onReadTimeRef = useRef(onRecordNotificationReadTime);
-  onReadTimeRef.current = onRecordNotificationReadTime;
-  const onUpdateActionRef = useRef(onUpdateNotificationAction);
-  onUpdateActionRef.current = onUpdateNotificationAction;
-  const touchStartXRef = useRef<number | null>(null);
-  const suppressNextClickRef = useRef(false);
+  const [quickSubmitting, setQuickSubmitting] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
+
+  const flashFeedback = (message: string) => {
+    setFeedback(message);
+    onNotify?.(message);
+    window.setTimeout(() => {
+      setFeedback((current) => (current === message ? null : current));
+    }, 3200);
+  };
 
   useEffect(() => {
     setRecentSearches(loadRecentSearches(activeRole));
-    setIsSearchFocused(false);
-    setQuickMenuOpen(false);
-    setMobileReaderOpen(false);
-    setIncidentRoom(activeUser.assignedRoom || roomOptions[0] || '');
-    setSelectedNotificationIds([]);
-    setFilterPill('all');
-    setLabelFilter('');
-  }, [activeRole, activeUser.assignedRoom, roomOptions]);
+    setSelectedIds([]);
+  }, [activeRole]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setReminderTime(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    const dueReminders = Object.entries(notificationStates).filter(
-      ([, state]) =>
-        typeof state.snoozedUntil === 'string' &&
-        state.snoozedUntil.length > 0 &&
-        Date.parse(state.snoozedUntil) <= reminderTime &&
-        state.reminderNotifiedAt === null
-    );
-    if (dueReminders.length === 0) return;
-
-    const notifiedAt = new Date(reminderTime).toISOString();
-    dueReminders.forEach(([notificationId]) => {
-      onUpdateActionRef.current(
-        notificationId,
-        { reminderNotifiedAt: notifiedAt },
-        'reminder-triggered'
-      );
-    });
-    flashFeedback(
-      dueReminders.length === 1
-        ? 'A snoozed notification is ready for follow-up.'
-        : `${dueReminders.length} snoozed notifications are ready for follow-up.`
-    );
-  }, [notificationStates, reminderTime]);
-
-  useEffect(() => () => {
-    const session = readSessionRef.current;
-    if (!session) return;
-    const seconds = Math.round((Date.now() - session.startedAt) / 1000);
-    if (seconds > 0) {
-      onReadTimeRef.current(session.notificationId, seconds);
+    if (initialSelectedNoticeId) {
+      setSelectedItemId(initialSelectedNoticeId);
+      setActiveFilter('All');
+      setSelectedCategory('All');
     }
-  }, []);
+  }, [initialSelectedNoticeId]);
 
   useEffect(() => {
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (
-        searchContainerRef.current &&
-        !searchContainerRef.current.contains(event.target as Node)
-      ) {
-        setIsSearchFocused(false);
-      }
+    if (!quickMenuOpen) return;
+    const handleOutside = (event: MouseEvent) => {
       if (
         quickMenuRef.current &&
         !quickMenuRef.current.contains(event.target as Node)
@@ -355,391 +455,705 @@ export function UserInboxPage({
         setQuickMenuOpen(false);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setQuickMenuOpen(false);
-        setPreferencesOpen(false);
-      } else if (
-        event.key === '/' &&
-        document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA' &&
-        document.activeElement?.tagName !== 'SELECT'
-      ) {
-        event.preventDefault();
-        searchInputRef.current?.focus();
-      }
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setQuickMenuOpen(false);
     };
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
     return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
     };
-  }, []);
+  }, [quickMenuOpen]);
 
-  const recordSearchQuery = (rawQuery: string) => {
-    const trimmed = rawQuery.trim();
-    if (!trimmed) return;
-    setRecentSearches((prev) => {
-      const next = [
-        trimmed,
-        ...prev.filter((q) => q.toLowerCase() !== trimmed.toLowerCase()),
-      ].slice(0, MAX_RECENT_SEARCHES);
-      saveRecentSearches(activeRole, next);
-      return next;
-    });
-  };
+  // Build Unified Enterprise Notification Feed
+  const unifiedItems = useMemo<UnifiedNotificationItem[]>(() => {
+    const items: UnifiedNotificationItem[] = [];
+    const seenAnnouncementIds = new Set<string>();
 
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (trimmed.length < 2) return;
-    const timer = window.setTimeout(() => {
-      recordSearchQuery(trimmed);
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery, activeRole]);
-
-  const notificationStateFor = (notice: Announcement) => {
-    const stored = notificationStates[notice.id];
-    if (stored) return stored;
-    return {
-      ...createDefaultPersonalNotificationState(),
-      read:
-        notice.isReadByUserId?.[activeUser.id] ??
-        notice.isReadByCurrentRole?.[activeRole] ??
-        false,
-    };
-  };
-
-  const isNotificationRead = (notice: Announcement) =>
-    notificationStateFor(notice).read;
-
-  const finishReadSession = () => {
-    const session = readSessionRef.current;
-    if (!session) return;
-    readSessionRef.current = null;
-    const seconds = Math.round((Date.now() - session.startedAt) / 1000);
-    if (seconds > 0) {
-      onRecordNotificationReadTime(session.notificationId, seconds);
-    }
-  };
-
-  const roleNotices = useMemo(() => {
-    return announcements
-      .filter((a) => {
-        if (approvalStatus === 'Pending') {
-          return (
-            isAnnouncementVisibleToRole(a, 'Participant') &&
-            (a.targeting.everyoneAttending ||
-              a.targeting.roles.includes('Participant'))
-          );
-        }
-        return isAnnouncementVisibleToRole(a, activeRole);
-      })
-      .sort((a, b) => {
-        const pinnedDifference =
-          Number(notificationStates[b.id]?.pinned ?? false) -
-          Number(notificationStates[a.id]?.pinned ?? false);
-        if (pinnedDifference !== 0) return pinnedDifference;
-        const pw = getPriorityWeight(b.priority) - getPriorityWeight(a.priority);
-        if (pw !== 0) return pw;
-        return (b.publishedAt || b.createdAt).localeCompare(
-          a.publishedAt || a.createdAt
-        );
+    // 1. Delivered announcements visible to active role (Super Admin sees all delivered)
+    for (const notice of announcements) {
+      if (notice.trashedAt) continue;
+      if (notice.status !== 'Delivered') continue;
+      if (!isSuperAdmin && !isAnnouncementVisibleToRole(notice, activeRole)) {
+        continue;
+      }
+      seenAnnouncementIds.add(notice.id);
+      const state =
+        notificationStates[notice.id] ??
+        createDefaultPersonalNotificationState();
+      const isRead =
+        state.read ||
+        notice.isReadByUserId?.[activeUser.id] ||
+        notice.isReadByCurrentRole?.[activeRole] ||
+        false;
+      const createdAt = notice.publishedAt || notice.createdAt;
+      items.push({
+        id: notice.id,
+        sourceKind: 'announcement',
+        title: notice.title,
+        body: notice.body,
+        summary: notice.summary || notice.body.slice(0, 140),
+        category: mapAnnouncementCategory(notice),
+        senderName: notice.senderName || 'BAUST CSE Fest Organizing Committee',
+        senderRole: notice.senderRole,
+        priority: normalizePriority(notice.priority),
+        channel: notice.channels.join(', ') || 'In-App',
+        createdAt,
+        isRead,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        announcement: notice,
+        stateKey: notice.id,
+        metadata: [
+          { label: 'Notice Type', value: notice.type },
+          { label: 'Department / Scope', value: notice.category || 'General' },
+          ...(notice.targeting.rooms.length > 0
+            ? [{ label: 'Venue / Room', value: notice.targeting.rooms.join(', ') }]
+            : []),
+        ],
       });
-  }, [announcements, activeRole, approvalStatus, notificationStates]);
+    }
 
-  const emergencyNotices = useMemo(
-    () =>
-      roleNotices.filter(
-        (notice) =>
-          notice.priority === 'Emergency' &&
-          !notificationStateFor(notice).archived &&
-          !notificationStateFor(notice).deleted
-      ),
-    [roleNotices, notificationStates]
-  );
-
-  const unreadCount = useMemo(
-    () =>
-      roleNotices.filter(
-        (notice) =>
-          !notificationStateFor(notice).read &&
-          !notificationStateFor(notice).archived &&
-          !notificationStateFor(notice).deleted
-      ).length,
-    [roleNotices, activeRole, notificationStates, activeUser.id]
-  );
-
-  const trashedCount = useMemo(
-    () =>
-      roleNotices.filter((notice) => notificationStateFor(notice).deleted)
-        .length,
-    [roleNotices, notificationStates, activeRole, activeUser.id]
-  );
-
-  const activeInboxCount = useMemo(
-    () =>
-      roleNotices.filter((notice) => !notificationStateFor(notice).deleted)
-        .length,
-    [roleNotices, notificationStates, activeRole, activeUser.id]
-  );
-
-  const filteredNotices = useMemo(() => {
-    return roleNotices.filter((n) => {
-      const state = notificationStateFor(n);
-      const isRead = state.read;
-      const isSnoozed =
-        typeof state.snoozedUntil === 'string' &&
-        state.snoozedUntil.length > 0 &&
-        Date.parse(state.snoozedUntil) > reminderTime;
-
-      if (filterPill === 'trash') {
-        if (!state.deleted) return false;
-      } else {
-        if (state.deleted) return false;
-        if (filterPill === 'archived' ? !state.archived : state.archived) return false;
-        if (
-          filterPill === 'snoozed'
-            ? !isSnoozed
-            : isSnoozed
-        ) return false;
-      }
-      if (filterPill === 'unread' && isRead) return false;
-      if (filterPill === 'starred' && !state.starred) return false;
-      if (filterPill === 'saved' && !state.saved) return false;
-      if (filterPill === 'pinned' && !state.pinned) return false;
-      if (filterPill === 'high-priority' && !['High', 'Emergency'].includes(n.priority)) return false;
+    // 2. Cloud `public.notifications` rows (direct personal/system/role/approval alerts)
+    for (const alert of staffNotifications) {
+      if (!isSuperAdmin && alert.userId !== activeUser.id) continue;
+      // Avoid duplicate if tied directly to an already-rendered delivered announcement unless archived/deleted differs or Super Admin inspects
       if (
-        filterPill === 'emergency' &&
-        n.priority !== 'Emergency' &&
-        n.type !== 'Emergency Alert'
+        alert.announcementId &&
+        seenAnnouncementIds.has(alert.announcementId) &&
+        !alert.isDeleted &&
+        !alert.isArchived
       ) {
-        return false;
+        continue;
       }
-      if (
-        filterPill === 'schedule-rooms' &&
-        n.type !== 'Schedule / Room Change'
-      ) {
-        return false;
-      }
-      if (
-        filterPill === 'competitions' &&
-        n.type !== 'Competition Update'
-      ) {
-        return false;
-      }
-      if (
-        filterPill === 'my-department' &&
-        !n.targeting.rooms.includes(activeUser.assignedRoom || '') &&
-        !(
-          activeUser.assignedRoom &&
-          `${n.title} ${n.body} ${n.category}`
-            .toLowerCase()
-            .includes(activeUser.assignedRoom.toLowerCase())
-        ) &&
-        !(activeUser.affiliation && `${n.title} ${n.body} ${n.category}`.toLowerCase().includes(activeUser.affiliation.toLowerCase()))
-      ) return false;
-      if (
-        filterPill === 'my-events' &&
-        n.targeting.competitions.length === 0 &&
-        !['Competition Update', 'Ceremony'].includes(n.type)
-      ) return false;
-      if (filterPill === 'recently-viewed' && !state.lastOpenedAt) return false;
-      if (filterPill === 'frequently-accessed' && state.viewCount < 3) return false;
-      if (filterPill === 'history') return false;
-      if (labelFilter && !state.labels.includes(labelFilter)) return false;
+      const itemId = `cloud-alert:${alert.id}`;
+      items.push({
+        id: itemId,
+        sourceKind: 'cloud-alert',
+        title: alert.title || 'Platform Notification',
+        body: alert.body || 'System notification alert recorded in workspace.',
+        summary: (alert.body || '').slice(0, 140),
+        category: normalizeCloudAlertCategory(
+          alert.category,
+          alert.title,
+          alert.priority
+        ),
+        senderName: alert.senderName || 'BAUST CSE Fest System',
+        priority: normalizePriority(alert.priority),
+        channel: alert.channel || 'In-App',
+        createdAt: alert.createdAt,
+        isRead: alert.isRead,
+        isArchived: Boolean(alert.isArchived),
+        archivedAt: alert.archivedAt ?? null,
+        isDeleted: Boolean(alert.isDeleted),
+        deletedAt: alert.deletedAt ?? null,
+        isStarred: false,
+        isSaved: false,
+        isPinned: false,
+        cloudAlert: alert,
+        stateKey: itemId,
+        metadata: [
+          { label: 'Channel', value: alert.channel || 'In-App' },
+          ...(isSuperAdmin
+            ? [{ label: 'Recipient ID', value: alert.userId }]
+            : []),
+        ],
+      });
+    }
 
-      const noticeDate = new Date(n.publishedAt || n.createdAt);
-      if (dateFrom && noticeDate < new Date(`${dateFrom}T00:00:00`)) return false;
-      if (dateTo && noticeDate > new Date(`${dateTo}T23:59:59.999`)) return false;
+    // 3. Approval events (Approval category)
+    for (const log of approvalLogs) {
+      if (!isSuperAdmin && log.userId !== activeUser.id) continue;
+      const stateKey = `approval-evt:${log.id}`;
+      const state =
+        notificationStates[stateKey] ??
+        createDefaultPersonalNotificationState();
+      items.push({
+        id: stateKey,
+        sourceKind: 'event-feed',
+        title:
+          log.newStatus === 'Approved'
+            ? `Account Approved: ${log.userName}`
+            : log.newStatus === 'Rejected'
+              ? `Registration Rejected: ${log.userName}`
+              : `Approval Updated (${log.newStatus}): ${log.userName}`,
+        body:
+          log.approvalNotes ||
+          `Approval status updated from ${log.previousStatus} to ${log.newStatus} by ${log.actorName}.`,
+        summary: `${log.previousStatus} -> ${log.newStatus} · By ${log.actorName}`,
+        category: 'Approval',
+        senderName: log.actorName || 'Approval Authority',
+        priority: log.newStatus === 'Rejected' ? 'High' : 'Normal',
+        channel: 'In-App',
+        createdAt: log.createdAt,
+        isRead: state.read,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        stateKey,
+        metadata: [
+          { label: 'Target User', value: log.userEmail },
+          { label: 'Previous Status', value: log.previousStatus },
+          { label: 'New Status', value: log.newStatus },
+        ],
+      });
+    }
 
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matches =
-          n.title.toLowerCase().includes(q) ||
-          n.body.toLowerCase().includes(q) ||
-          n.type.toLowerCase().includes(q) ||
-          n.category.toLowerCase().includes(q) ||
-          n.senderName.toLowerCase().includes(q) ||
-          n.targeting.rooms.some((r) => r.toLowerCase().includes(q)) ||
-          n.targeting.competitions.some((competition) => competition.toLowerCase().includes(q)) ||
-          state.labels.some((label) => label.toLowerCase().includes(q));
-        if (!matches) return false;
+    // 4. Role changes (Role Changes category)
+    for (const rc of roleChangeLogs) {
+      if (!isSuperAdmin && rc.userId !== activeUser.id) continue;
+      const stateKey = `role-evt:${rc.id}`;
+      const state =
+        notificationStates[stateKey] ??
+        createDefaultPersonalNotificationState();
+      items.push({
+        id: stateKey,
+        sourceKind: 'event-feed',
+        title: `Role Assigned: ${rc.userName} -> ${rc.newRole}`,
+        body:
+          rc.notes ||
+          `Role updated from ${rc.previousRole} to ${rc.newRole} by ${rc.changedByName}. Permissions synchronized automatically.`,
+        summary: `${rc.previousRole} -> ${rc.newRole} · Updated by ${rc.changedByName}`,
+        category: 'Role Changes',
+        senderName: rc.changedByName || 'Super Admin',
+        priority: rc.newRole === 'Organizer' || rc.newRole === 'Super Admin' ? 'High' : 'Normal',
+        channel: 'In-App',
+        createdAt: rc.changedAt,
+        isRead: state.read,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        stateKey,
+        metadata: [
+          { label: 'Account', value: rc.userEmail },
+          { label: 'Previous Role', value: rc.previousRole },
+          { label: 'Current Role', value: rc.newRole },
+        ],
+      });
+    }
+
+    // 5. Organizer direct messages & replies (Messages category)
+    for (const thread of messageThreads) {
+      const latestReply = thread.replies[thread.replies.length - 1];
+      const latestAt =
+        latestReply?.createdAt || thread.lastMessageAt || thread.createdAt;
+      const stateKey = `msg-evt:${thread.id}:${thread.replies.length}`;
+      const state =
+        notificationStates[stateKey] ??
+        createDefaultPersonalNotificationState();
+      items.push({
+        id: stateKey,
+        sourceKind: 'event-feed',
+        title: latestReply
+          ? `Reply on "${thread.subject}"`
+          : `Message: ${thread.subject}`,
+        body: latestReply ? latestReply.body : thread.body,
+        summary: latestReply
+          ? `${latestReply.authorName}: ${latestReply.body.slice(0, 110)}`
+          : `To ${thread.recipientOrganizerName}: ${thread.body.slice(0, 110)}`,
+        category: 'Messages',
+        senderName: latestReply?.authorName || thread.senderName,
+        priority: thread.status === 'Replied' ? 'High' : 'Normal',
+        channel: 'Direct Message',
+        createdAt: latestAt,
+        isRead: state.read,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        stateKey,
+        metadata: [
+          { label: 'Status', value: thread.status },
+          { label: 'Recipient', value: thread.recipientOrganizerName },
+          { label: 'Replies', value: String(thread.replies.length) },
+        ],
+      });
+    }
+
+    // 6. Security & System Activity Logs
+    for (const act of activityLogs.slice(0, 80)) {
+      if (!isSuperAdmin && act.userId !== activeUser.id) continue;
+      const actionLower = act.action.toLowerCase();
+      const isSecurity =
+        act.category === 'security' ||
+        actionLower.includes('block') ||
+        actionLower.includes('suspend') ||
+        actionLower.includes('password') ||
+        actionLower.includes('security') ||
+        actionLower.includes('delete') ||
+        actionLower.includes('verify');
+      const isSystem =
+        act.category === 'governance' ||
+        actionLower.includes('retention') ||
+        actionLower.includes('restore') ||
+        actionLower.includes('profile') ||
+        actionLower.includes('sync');
+      if (!isSecurity && !isSystem) continue;
+
+      const stateKey = `act-evt:${act.id}`;
+      const state =
+        notificationStates[stateKey] ??
+        createDefaultPersonalNotificationState();
+      items.push({
+        id: stateKey,
+        sourceKind: 'event-feed',
+        title: `${act.action.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}`,
+        body: act.details || `${act.actorName} performed ${act.action}.`,
+        summary: `${act.actorName} · ${act.details || act.action}`,
+        category: isSecurity ? 'Security' : 'System',
+        senderName: act.actorName || 'System Audit Engine',
+        priority:
+          actionLower.includes('block') || actionLower.includes('delete')
+            ? 'High'
+            : 'Normal',
+        channel: 'System Audit',
+        createdAt: act.createdAt,
+        isRead: state.read,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        stateKey,
+        metadata: [
+          { label: 'Actor', value: act.actorName },
+          { label: 'Event Type', value: act.action },
+        ],
+      });
+    }
+
+    // 7. Incident alerts (Alerts category) & Info Requests (Events category)
+    for (const inc of incidentReports) {
+      if (!isSuperAdmin && inc.reporterId !== activeUser.id) continue;
+      const stateKey = `inc-evt:${inc.id}:${inc.status}`;
+      const state =
+        notificationStates[stateKey] ??
+        createDefaultPersonalNotificationState();
+      items.push({
+        id: stateKey,
+        sourceKind: 'event-feed',
+        title: `Incident ${inc.referenceCode}: ${inc.category} (${inc.status})`,
+        body: inc.resolutionNotes
+          ? `${inc.description}\n\nResolution: ${inc.resolutionNotes}`
+          : inc.description,
+        summary: `${inc.location} · Severity: ${inc.severity} · Status: ${inc.status}`,
+        category: 'Alerts',
+        senderName: inc.resolvedByName || inc.reporterName,
+        priority:
+          inc.severity === 'Critical'
+            ? 'Emergency'
+            : inc.severity === 'High'
+              ? 'High'
+              : 'Normal',
+        channel: 'Operations',
+        createdAt: inc.updatedAt || inc.createdAt,
+        isRead: state.read,
+        isArchived: state.archived,
+        archivedAt: state.archivedAt,
+        isDeleted: state.deleted,
+        deletedAt: state.deletedAt,
+        isStarred: state.starred,
+        isSaved: state.saved,
+        isPinned: state.pinned,
+        stateKey,
+        metadata: [
+          { label: 'Reference', value: inc.referenceCode },
+          { label: 'Location', value: inc.location },
+          { label: 'Severity', value: inc.severity },
+        ],
+      });
+    }
+
+    // Sort newest first, pinned on top when not in Trash
+    return items.sort((a, b) => {
+      if (!a.isDeleted && !b.isDeleted) {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
       }
-      return true;
+      const pDiff = getPriorityWeight(b.priority) - getPriorityWeight(a.priority);
+      if (
+        (a.priority === 'Emergency' || b.priority === 'Emergency') &&
+        !a.isRead &&
+        !b.isRead &&
+        pDiff !== 0
+      ) {
+        return pDiff;
+      }
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
     });
   }, [
-    roleNotices,
+    activityLogs,
     activeRole,
-    activeUser,
-    dateFrom,
-    dateTo,
-    filterPill,
-    labelFilter,
+    activeUser.id,
+    announcements,
+    approvalLogs,
+    incidentReports,
+    isSuperAdmin,
+    messageThreads,
     notificationStates,
-    reminderTime,
-    searchQuery,
+    roleChangeLogs,
+    staffNotifications,
   ]);
 
-  const selectedNotice = useMemo(() => {
-    const allowDeleted = filterPill === 'trash';
-    if (selectedNoticeId) {
-      const found = filteredNotices.find((n) => n.id === selectedNoticeId);
-      if (found) return allowDeleted || !notificationStateFor(found).deleted ? found : null;
-      const inRole = roleNotices.find((n) => n.id === selectedNoticeId);
-      if (inRole) return allowDeleted || !notificationStateFor(inRole).deleted ? inRole : null;
-    }
-    const first = filteredNotices[0] ?? (allowDeleted ? null : roleNotices.find((n) => !notificationStateFor(n).deleted) ?? null);
-    return first && (allowDeleted || !notificationStateFor(first).deleted) ? first : null;
-  }, [filteredNotices, filterPill, roleNotices, selectedNoticeId, notificationStates]);
-
-  const handleOpenNotice = (notice: Announcement) => {
-    if (searchQuery.trim()) {
-      recordSearchQuery(searchQuery);
-    }
-    finishReadSession();
-    setSelectedNoticeId(notice.id);
-    setMobileReaderOpen(true);
-    const state = notificationStateFor(notice);
-    setDraftResponse(state.draftResponse);
-    setFollowUpDueAt(toLocalDateTimeValue(state.dueAt));
-    onRecordNotificationView(notice.id);
-    readSessionRef.current = {
-      notificationId: notice.id,
-      startedAt: Date.now(),
+  // Filter counts for header & left category rail
+  const categoryUnreadCounts = useMemo(() => {
+    const counts: Record<UnifiedCategoryFilter, number> = {
+      All: 0,
+      System: 0,
+      Announcement: 0,
+      Approval: 0,
+      'Role Changes': 0,
+      Events: 0,
+      Messages: 0,
+      Security: 0,
+      Alerts: 0,
     };
-    window.history.replaceState(
-      null,
-      '',
-      `#notification=${encodeURIComponent(notice.id)}`
-    );
-    if (!isNotificationRead(notice)) {
-      onToggleRead(notice.id, activeRole, true);
+    for (const item of unifiedItems) {
+      if (item.isDeleted || item.isArchived || item.isRead) continue;
+      counts.All += 1;
+      counts[item.category] += 1;
     }
-  };
+    return counts;
+  }, [unifiedItems]);
 
-  const appliedTargetNoticeRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const hashId = new URLSearchParams(
-      window.location.hash.replace(/^#/, '')
-    ).get('notification');
-    const targetId = initialSelectedNoticeId || hashId;
-    if (!targetId || appliedTargetNoticeRef.current === targetId) return;
-    const targetNotice = roleNotices.find((notice) => notice.id === targetId);
-    if (targetNotice) {
-      appliedTargetNoticeRef.current = targetId;
-      handleOpenNotice(targetNotice);
-    }
-  }, [initialSelectedNoticeId, roleNotices]);
-
-  useEffect(() => {
-    if (!selectedNotice) {
-      setDraftResponse('');
-      setFollowUpDueAt('');
-      return;
-    }
-    const state = notificationStateFor(selectedNotice);
-    setDraftResponse(state.draftResponse ?? '');
-    setFollowUpDueAt(toLocalDateTimeValue(state.dueAt));
-  }, [selectedNotice?.id]);
-
-  const handleSelectRecentSearch = (query: string) => {
-    setSearchQuery(query);
-    recordSearchQuery(query);
-    setIsSearchFocused(false);
-    searchInputRef.current?.blur();
-  };
-
-  const handleRemoveRecentSearch = (queryToRemove: string) => {
-    setRecentSearches((prev) => {
-      const next = prev.filter((q) => q !== queryToRemove);
-      saveRecentSearches(activeRole, next);
-      return next;
-    });
-  };
-
-  const handleClearRecentSearches = () => {
-    setRecentSearches([]);
-    saveRecentSearches(activeRole, []);
-  };
-
-  const flashFeedback = (msg: string) => {
-    setFeedback(msg);
-    window.setTimeout(() => {
-      setFeedback((prev) => (prev === msg ? null : prev));
-    }, 3200);
-  };
-
-  const flashPrefsSaved = () => {
-    setPrefsSavedBanner(true);
-    window.setTimeout(() => setPrefsSavedBanner(false), 2000);
-  };
-
-  const handleSnooze = (notice: Announcement) => {
-    const now = new Date();
-    let until: Date;
-    if (customSnooze) {
-      until = new Date(customSnooze);
-    } else {
-      switch (snoozeChoice) {
-        case '1h':
-          until = new Date(now.getTime() + 60 * 60 * 1000);
-          break;
-        case '3h':
-          until = new Date(now.getTime() + 3 * 60 * 60 * 1000);
-          break;
-        case 'tomorrow':
-          until = new Date(now);
-          until.setDate(until.getDate() + 1);
-          until.setHours(9, 0, 0, 0);
-          break;
-        case 'next-week':
-          until = new Date(now);
-          until.setDate(until.getDate() + 7);
-          until.setHours(9, 0, 0, 0);
-          break;
-        default:
-          flashFeedback('Choose a snooze duration.');
-          return;
+  const filterCounts = useMemo(() => {
+    let all = 0;
+    let unread = 0;
+    let read = 0;
+    let highPriority = 0;
+    let archived = 0;
+    let trash = 0;
+    for (const item of unifiedItems) {
+      if (selectedCategory !== 'All' && item.category !== selectedCategory) {
+        continue;
+      }
+      if (item.isDeleted) {
+        trash += 1;
+        continue;
+      }
+      if (item.isArchived) {
+        archived += 1;
+        continue;
+      }
+      all += 1;
+      if (item.isRead) read += 1;
+      else unread += 1;
+      if (item.priority === 'Emergency' || item.priority === 'High') {
+        highPriority += 1;
       }
     }
-    if (Number.isNaN(until.getTime()) || until <= now) {
-      flashFeedback('Choose a future reminder time.');
+    return {
+      All: all,
+      Unread: unread,
+      Read: read,
+      'High Priority': highPriority,
+      Archived: archived,
+      Trash: trash,
+    };
+  }, [selectedCategory, unifiedItems]);
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return unifiedItems.filter((item) => {
+      if (selectedCategory !== 'All' && item.category !== selectedCategory) {
+        return false;
+      }
+      if (activeFilter === 'Trash') {
+        if (!item.isDeleted) return false;
+      } else if (activeFilter === 'Archived') {
+        if (item.isDeleted || !item.isArchived) return false;
+      } else {
+        if (item.isDeleted || item.isArchived) return false;
+        if (activeFilter === 'Unread' && item.isRead) return false;
+        if (activeFilter === 'Read' && !item.isRead) return false;
+        if (
+          activeFilter === 'High Priority' &&
+          item.priority !== 'Emergency' &&
+          item.priority !== 'High'
+        ) {
+          return false;
+        }
+      }
+
+      if (dateFilter && toIsoDateKey(item.createdAt) !== dateFilter) {
+        return false;
+      }
+
+      if (q) {
+        const haystack =
+          `${item.title} ${item.senderName} ${item.category} ${item.summary} ${item.body}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+
+      return true;
+    });
+  }, [activeFilter, dateFilter, searchQuery, selectedCategory, unifiedItems]);
+
+  const selectedItem = useMemo(
+    () =>
+      filteredItems.find((item) => item.id === selectedItemId) ??
+      unifiedItems.find((item) => item.id === selectedItemId) ??
+      filteredItems[0] ??
+      null,
+    [filteredItems, selectedItemId, unifiedItems]
+  );
+
+  // Track view & read duration on announcement-backed items
+  const activeViewNoticeId =
+    selectedItem?.sourceKind === 'announcement' ? selectedItem.id : null;
+
+  useEffect(() => {
+    if (!activeViewNoticeId) return;
+    onRecordNotificationView(activeViewNoticeId);
+    const openedAt = Date.now();
+    return () => {
+      const elapsedSeconds = Math.max(
+        1,
+        Math.round((Date.now() - openedAt) / 1000)
+      );
+      if (elapsedSeconds >= 2) {
+        onRecordNotificationReadTime(activeViewNoticeId, elapsedSeconds);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeViewNoticeId]);
+
+  // Unified Read / Archive / Delete / Restore Handlers
+  const handleItemReadToggle = async (
+    item: UnifiedNotificationItem,
+    nextRead: boolean
+  ) => {
+    if (item.sourceKind === 'announcement' && item.announcement) {
+      onToggleRead(item.announcement.id, activeRole, nextRead);
+      return;
+    }
+    if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+      await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+        isRead: nextRead,
+      });
       return;
     }
     onUpdateNotificationAction(
-      notice.id,
-      { snoozedUntil: until.toISOString(), reminderNotifiedAt: null },
-      'snoozed',
-      until.toISOString()
+      item.stateKey,
+      { read: nextRead },
+      nextRead ? 'read' : 'unread'
     );
-    setCustomSnooze('');
-    flashFeedback(`Reminder set for ${formatDhakaDateTime(until.toISOString())}.`);
   };
 
-  const handleCopyText = async (
-    text: string,
-    successMessage: string,
-    noticeId?: string
+  const handleItemArchiveToggle = async (
+    item: UnifiedNotificationItem,
+    nextArchived: boolean
   ) => {
+    if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+      await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+        isArchived: nextArchived,
+      });
+      flashFeedback(
+        nextArchived
+          ? 'Notification archived.'
+          : 'Notification restored from archive.'
+      );
+      return;
+    }
+    onUpdateNotificationAction(
+      item.stateKey,
+      {
+        archived: nextArchived,
+        archivedAt: nextArchived ? new Date().toISOString() : null,
+      },
+      nextArchived ? 'archived' : 'unarchived'
+    );
+    flashFeedback(
+      nextArchived
+        ? 'Notification archived.'
+        : 'Notification moved back to Inbox.'
+    );
+  };
+
+  const handleItemTrashToggle = async (
+    item: UnifiedNotificationItem,
+    nextDeleted: boolean
+  ) => {
+    if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+      await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+        isDeleted: nextDeleted,
+      });
+      flashFeedback(
+        nextDeleted
+          ? 'Notification moved to Trash.'
+          : 'Notification restored to Notification Center.'
+      );
+      return;
+    }
+    onUpdateNotificationAction(
+      item.stateKey,
+      {
+        deleted: nextDeleted,
+        deletedAt: nextDeleted ? new Date().toISOString() : null,
+        archived: false,
+      },
+      nextDeleted ? 'deleted' : 'restored'
+    );
+    flashFeedback(
+      nextDeleted
+        ? 'Notification moved to Trash.'
+        : 'Notification restored from Trash.'
+    );
+  };
+
+  const handleMarkAllVisibleRead = async () => {
+    onMarkAllRead(activeRole);
+    const unreadEventIds = unifiedItems
+      .filter((i) => !i.isDeleted && !i.isArchived && !i.isRead && i.sourceKind === 'event-feed')
+      .map((i) => i.stateKey);
+    if (unreadEventIds.length > 0) {
+      onBulkUpdateNotifications(unreadEventIds, { read: true }, 'read');
+    }
+    flashFeedback('All notifications marked as read.');
+  };
+
+  const handleBulkAction = async (
+    actionType: 'read' | 'unread' | 'archive' | 'delete' | 'restore'
+  ) => {
+    if (selectedIds.length === 0) return;
+    const targets = unifiedItems.filter((item) => selectedIds.includes(item.id));
+    const announcementOrEventKeys = targets
+      .filter((t) => t.sourceKind !== 'cloud-alert')
+      .map((t) => t.stateKey);
+    const cloudAlerts = targets.filter((t) => t.sourceKind === 'cloud-alert' && t.cloudAlert);
+
+    const nowIso = new Date().toISOString();
+    if (announcementOrEventKeys.length > 0) {
+      if (actionType === 'read') {
+        onBulkUpdateNotifications(announcementOrEventKeys, { read: true }, 'read');
+      } else if (actionType === 'unread') {
+        onBulkUpdateNotifications(announcementOrEventKeys, { read: false }, 'unread');
+      } else if (actionType === 'archive') {
+        onBulkUpdateNotifications(
+          announcementOrEventKeys,
+          { archived: true, archivedAt: nowIso },
+          'archived'
+        );
+      } else if (actionType === 'delete') {
+        onBulkUpdateNotifications(
+          announcementOrEventKeys,
+          { deleted: true, deletedAt: nowIso, archived: false },
+          'deleted'
+        );
+      } else if (actionType === 'restore') {
+        onBulkUpdateNotifications(
+          announcementOrEventKeys,
+          { deleted: false, deletedAt: null, archived: false },
+          'restored'
+        );
+      }
+    }
+
+    for (const item of cloudAlerts) {
+      if (!item.cloudAlert) continue;
+      if (actionType === 'read') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isRead: true });
+      } else if (actionType === 'unread') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isRead: false });
+      } else if (actionType === 'archive') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isArchived: true });
+      } else if (actionType === 'delete') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isDeleted: true });
+      } else if (actionType === 'restore') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+          isDeleted: false,
+          isArchived: false,
+        });
+      }
+    }
+
+    setSelectedIds([]);
+    flashFeedback(`Updated ${targets.length} selected notification${targets.length === 1 ? '' : 's'}.`);
+  };
+
+  const handleAttachmentDownload = (
+    noticeId: string,
+    attachment: Announcement['attachments'][number]
+  ) => {
+    onTrackClick(noticeId, attachment.id, 'download');
+    const downloadUrl =
+      attachment.dataUrl ||
+      (attachment.mockUrl?.startsWith('http') ? attachment.mockUrl : undefined);
+    if (!downloadUrl) {
+      flashFeedback(`No file binary attached for ${attachment.fileName}.`);
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = downloadUrl;
+    link.download = attachment.fileName;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    flashFeedback(`Download started: ${attachment.fileName}`);
+  };
+
+  const handleAttachmentView = (
+    noticeId: string,
+    attachment: Announcement['attachments'][number]
+  ) => {
+    onTrackClick(noticeId, attachment.id, 'view');
+    const viewUrl =
+      attachment.dataUrl ||
+      (attachment.mockUrl?.startsWith('http') ? attachment.mockUrl : undefined);
+    if (viewUrl) {
+      const link = document.createElement('a');
+      link.href = viewUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+    flashFeedback(`Opened attachment: ${attachment.fileName}`);
+  };
+
+  const handleCopyText = async (text: string, label: string, stateKey?: string) => {
     try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard access is unavailable in this browser.');
-      }
       await navigator.clipboard.writeText(text);
-      if (noticeId) {
-        onUpdateNotificationAction(noticeId, {}, 'copied');
+      if (stateKey) {
+        onUpdateNotificationAction(stateKey, {}, 'copied');
       }
-      flashFeedback(successMessage);
+      flashFeedback(label);
     } catch {
-      flashFeedback('Could not access the clipboard. Check browser permissions.');
+      flashFeedback('Clipboard access unavailable in this browser context.');
     }
   };
 
-  const noticeContent = (notice: Announcement) =>
-    `${notice.title}\n${notice.type} · ${notice.category}\nFrom: ${notice.senderName}\n${formatDhakaDateTime(notice.publishedAt || notice.createdAt)}\n\n${notice.body}`;
+  const handleSearchCommit = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const next = [
+      trimmed,
+      ...recentSearches.filter((q) => q.toLowerCase() !== trimmed.toLowerCase()),
+    ].slice(0, MAX_RECENT_SEARCHES);
+    setRecentSearches(next);
+    saveRecentSearches(activeRole, next);
+  };
 
   const toggleMatrixCell = (
     type: NotificationType,
@@ -756,799 +1170,534 @@ export function UserInboxPage({
         },
       },
     });
-    flashPrefsSaved();
+    flashFeedback('Channel preference updated.');
   };
 
-  const handleAttachmentDownload = (
-    noticeId: string,
-    attachment: Announcement['attachments'][number]
+  const toggleSelectItem = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const updateEnterprisePref = (
+    patch: Partial<EnterpriseNotificationPreferences>
   ) => {
-    onTrackClick(noticeId, attachment.id, 'download');
-    if (!attachment.dataUrl) {
-      flashFeedback(`Sample attachment download: ${attachment.fileName}`);
-      return;
-    }
-
-    const link = document.createElement('a');
-    link.href = attachment.dataUrl;
-    link.download = attachment.fileName;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    flashFeedback(`Download started: ${attachment.fileName}`);
+    if (!onUpdateEnterpriseNotificationPrefs) return;
+    onUpdateEnterpriseNotificationPrefs({
+      ...enterpriseNotificationPrefs,
+      ...patch,
+    });
   };
 
-  const handleAttachmentView = (
-    noticeId: string,
-    attachmentId: string,
-    fileName: string
-  ) => {
-    onTrackClick(noticeId, attachmentId, 'view');
-    flashFeedback(`Opened attachment: ${fileName}`);
-  };
-
-  const handleActionLink = (noticeId: string, label: string) => {
-    onTrackClick(noticeId);
-    flashFeedback(`Opened "${label}"`);
-  };
-
-  const availableLabels = Array.from(
-    new Set(Object.values(notificationStates).flatMap((state) => state.labels))
-  ).sort((left, right) => left.localeCompare(right));
-  const filterPills: { id: InboxFilterPill; label: string }[] = [
-    { id: 'all', label: `All (${activeInboxCount})` },
-    { id: 'unread', label: `Unread (${unreadCount})` },
-    { id: 'starred', label: 'Starred' },
-    { id: 'saved', label: 'Saved' },
-    { id: 'pinned', label: 'Pinned' },
-    { id: 'archived', label: 'Archived' },
-    { id: 'snoozed', label: 'Snoozed' },
-    { id: 'high-priority', label: 'High priority' },
-    { id: 'emergency', label: 'Emergency alerts' },
-    { id: 'my-department', label: 'My department' },
-    { id: 'my-events', label: 'My events' },
-    { id: 'recently-viewed', label: 'Recently viewed' },
-    { id: 'frequently-accessed', label: 'Frequently accessed' },
-    { id: 'schedule-rooms', label: 'Schedule & Rooms' },
-    { id: 'competitions', label: 'Competitions' },
-    { id: 'trash', label: `Trash (${trashedCount})` },
-    { id: 'history', label: 'History' },
-  ];
-
-  const applyBulkAction = (
-    patch: Partial<PersonalNotificationState>,
-    action: NotificationActionName
-  ) => {
-    if (selectedNotificationIds.length === 0) return;
-    onBulkUpdateNotifications(selectedNotificationIds, patch, action);
-    setSelectedNotificationIds([]);
-    flashFeedback(`Updated ${selectedNotificationIds.length} notifications.`);
-  };
-
-  const exportSelected = () => {
-    const records = roleNotices
-      .filter((notice) => selectedNotificationIds.includes(notice.id))
-      .map((notice) => ({
-        notice,
-        personalStatus: notificationStateFor(notice),
-      }));
-    try {
-      const file = new Blob([JSON.stringify(records, null, 2)], {
-        type: 'application/json',
-      });
-      const url = URL.createObjectURL(file);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'baust-notifications-export.json';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
-      onBulkUpdateNotifications(selectedNotificationIds, {}, 'exported');
-      setSelectedNotificationIds([]);
-      flashFeedback('Selected notifications exported.');
-    } catch {
-      flashFeedback('The notification export could not be created.');
-    }
-  };
-
-  const toggleSelection = (notificationId: string) => {
-    setSelectedNotificationIds((selected) =>
-      selected.includes(notificationId)
-        ? selected.filter((id) => id !== notificationId)
-        : [...selected, notificationId]
-    );
-  };
-
-  const handleAddLabel = (notice: Announcement) => {
-    const label = labelDraft.trim().slice(0, 32);
-    if (!label) return;
-    const labels = notificationStateFor(notice).labels;
-    if (labels.some((existing) => existing.toLowerCase() === label.toLowerCase())) {
-      flashFeedback('That label is already assigned.');
-      return;
-    }
-    onUpdateNotificationAction(
-      notice.id,
-      { labels: [...labels, label] },
-      'label-added',
-      label
-    );
-    setLabelDraft('');
-  };
-
-  const handleRemoveLabel = (notice: Announcement, label: string) => {
-    onUpdateNotificationAction(
-      notice.id,
-      {
-        labels: notificationStateFor(notice).labels.filter(
-          (existing) => existing !== label
-        ),
-      },
-      'label-removed',
-      label
-    );
-  };
-
-  const handleCopyNoticeContent = (notice: Announcement) =>
-    handleCopyText(noticeContent(notice), 'Notice content copied.', notice.id);
-
-  const handleCopyNoticeLink = (notice: Announcement) => {
-    const link = `${window.location.origin}${window.location.pathname}#notification=${encodeURIComponent(notice.id)}`;
-    void handleCopyText(link, 'Notification link copied.', notice.id);
-  };
-
-  const handleShareNotice = async (notice: Announcement) => {
-    const text = noticeContent(notice);
-    const url = `${window.location.origin}${window.location.pathname}#notification=${encodeURIComponent(notice.id)}`;
-    try {
-      if (!navigator.share) {
-        await handleCopyText(`${text}\n\n${url}`, 'Notice details copied for sharing.', notice.id);
-        return;
-      }
-      await navigator.share({ title: notice.title, text, url });
-      onUpdateNotificationAction(notice.id, {}, 'shared');
-      flashFeedback('Notice shared.');
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      flashFeedback('Could not share this notice from the current browser.');
-    }
-  };
-
-  const handlePrintNotice = (notice: Announcement) => {
-    onUpdateNotificationAction(notice.id, {}, 'printed');
-    flashFeedback('Choose “Save as PDF” in the print dialog to download a PDF.');
-    window.print();
-  };
-
-  const saveDraftResponse = (notice: Announcement) => {
-    onUpdateNotificationAction(
-      notice.id,
-      { draftResponse },
-      'response-draft-saved'
-    );
-    flashFeedback('Response draft saved on this device.');
-  };
-
-  const selectedNotificationState = selectedNotice
-    ? notificationStateFor(selectedNotice)
+  const selectedState = selectedItem
+    ? notificationStates[selectedItem.stateKey] ??
+      createDefaultPersonalNotificationState()
     : null;
+
+  const selectedAttachments = selectedItem?.announcement
+    ? getAttachmentsForChannel(selectedItem.announcement, 'In-App')
+    : [];
 
   return (
     <div className="space-y-4">
-      <style>{`
-        @media print {
-          body * { visibility: hidden !important; }
-          #notification-print-content,
-          #notification-print-content * { visibility: visible !important; }
-          #notification-print-content {
-            position: fixed !important;
-            inset: 0 !important;
-            width: 100% !important;
-            max-height: none !important;
-            overflow: visible !important;
-            padding: 24px !important;
-            border: 0 !important;
-            box-shadow: none !important;
-            background: #fff !important;
-            color: #111 !important;
-          }
-        }
-      `}</style>
-      {emergencyNotices.length > 0 && (
-        <div
-          role="region"
-          aria-label="Active Emergency Alerts"
-          className="rounded-xl border border-red-300 bg-red-600 p-3.5 text-white dark:border-red-700/80 dark:bg-red-700"
-        >
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-start gap-3">
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-white/15 shrink-0">
-                <AlertTriangle
-                  className="h-4 w-4 text-white"
-                  aria-hidden="true"
-                />
-              </span>
-              <div>
-                <div className="text-[11px] font-bold tracking-wider text-red-100">
-                  ACTIVE EMERGENCY ALERT ·{' '}
-                  {emergencyNotices[0].targeting.rooms.join(', ') ||
-                    'CAMPUS WIDE'}
-                </div>
-                <div className="mt-0.5 font-display text-sm font-bold text-white">
-                  {emergencyNotices[0].title}
-                </div>
-              </div>
+      {/* Top Enterprise Notification Center Command Header */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-emerald-800/60 dark:bg-[#061D15]">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-950 text-white dark:bg-emerald-700">
+              <BellRing className="h-5 w-5" />
             </div>
-            <button
-              type="button"
-              onClick={() => handleOpenNotice(emergencyNotices[0])}
-              className="inline-flex items-center justify-center rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 dark:bg-[#061D15] dark:text-red-200 dark:hover:bg-[#09291E] whitespace-nowrap shrink-0"
-            >
-              Read Protocol
-            </button>
-          </div>
-        </div>
-      )}
-
-      <div className="flex flex-col gap-3 rounded-xl border border-emerald-200/70 bg-white p-4 dark:border-emerald-800/60 dark:bg-[#061D15]">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h1 className="font-display text-lg font-bold text-emerald-950 dark:text-emerald-50">
-              {activeUser.fullName} · {activeRole} Inbox
-            </h1>
-            <p className="text-xs text-emerald-900/60 dark:text-emerald-300/65">
-              {[
-                activeUser.affiliation,
-                activeUser.assignedRoom
-                  ? `Venue: ${activeUser.assignedRoom}`
-                  : null,
-                approvalStatus === 'Pending'
-                  ? 'Approval pending (showing public & participant notices)'
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(' · ') || 'Personal Notification Feed'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={unreadCount === 0}
-              onClick={() => onMarkAllRead(activeRole)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50/70 disabled:cursor-not-allowed disabled:opacity-45 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E] whitespace-nowrap"
-            >
-              <CheckCheck
-                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
-                aria-hidden="true"
-              />
-              Mark all read ({unreadCount})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPreferencesOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500 whitespace-nowrap"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              Preferences
-            </button>
-          </div>
-        </div>
-
-        <div className="space-y-3 border-t border-emerald-100 pt-3 dark:border-emerald-800/60">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-emerald-50/80 p-1 dark:border dark:border-emerald-800/50 dark:bg-[#041811]">
-            {filterPills.map((pill) => (
-              <button
-                key={pill.id}
-                type="button"
-                onClick={() => setFilterPill(pill.id)}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                  filterPill === pill.id
-                    ? 'bg-white text-emerald-950 shadow-sm dark:bg-[#0B2E22] dark:text-emerald-50'
-                    : 'text-emerald-900/65 hover:text-emerald-950 dark:text-emerald-300/75 dark:hover:text-emerald-50'
-                }`}
-              >
-                {pill.label}
-              </button>
-            ))}
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight text-slate-950 dark:text-emerald-50">
+                  Enterprise Notification Center
+                </h1>
+                <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800 tabular-nums dark:bg-emerald-900/60 dark:text-emerald-200">
+                  {categoryUnreadCounts.All} unread
+                </span>
+                <span className="rounded-md border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600 dark:border-emerald-800/60 dark:text-emerald-200/80">
+                  {activeRole}
+                  {approvalStatus === 'Pending' ? ' · Pending Approval' : ''}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-emerald-200/70">
+                Real-time unified alerts for system events, announcements, approvals, role updates, messages, and security.
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-          <label className="sr-only" htmlFor="notification-date-from">From date</label>
-          <input
-            id="notification-date-from"
-            type="date"
-            aria-label="Filter from date"
-            value={dateFrom}
-            onChange={(event) => setDateFrom(event.target.value)}
-            className="min-h-9 rounded-lg border border-emerald-200/80 bg-white px-2 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-          />
-          <label className="sr-only" htmlFor="notification-date-to">To date</label>
-          <input
-            id="notification-date-to"
-            type="date"
-            aria-label="Filter to date"
-            value={dateTo}
-            onChange={(event) => setDateTo(event.target.value)}
-            className="min-h-9 rounded-lg border border-emerald-200/80 bg-white px-2 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-          />
-          {availableLabels.length > 0 && (
-            <select
-              aria-label="Filter by custom label"
-              value={labelFilter}
-              onChange={(event) => setLabelFilter(event.target.value)}
-              className="min-h-9 max-w-36 rounded-lg border border-emerald-200/80 bg-white px-2 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
+            <button
+              type="button"
+              onClick={() => void handleMarkAllVisibleRead()}
+              disabled={categoryUnreadCounts.All === 0}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-45 dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E]"
             >
-              <option value="">All labels</option>
-              {availableLabels.map((label) => <option key={label} value={label}>{label}</option>)}
-            </select>
-          )}
-          <div ref={searchContainerRef} className="relative min-w-0 flex-1 sm:flex-none">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-emerald-700/60 dark:text-emerald-400/60"
-              aria-hidden="true"
-            />
+              <CheckCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              Mark All Read
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivityDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E]"
+            >
+              <History className="h-3.5 w-3.5 text-slate-500 dark:text-emerald-300" />
+              Activity ({notificationEvents.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPrefsDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-900 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              Preferences
+              {enterpriseNotificationPrefs.dndEnabled && (
+                <span className="ml-0.5 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                  DND
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Search (Title, Sender, Category) + Date Filter */}
+        <div className="mt-4 flex flex-col gap-2.5 border-t border-slate-100 pt-3.5 sm:flex-row sm:items-center dark:border-emerald-900/50">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-emerald-300/60" />
             <input
-              ref={searchInputRef}
               type="text"
-              role="combobox"
-              aria-expanded={isSearchFocused}
-              aria-controls="inbox-recent-searches"
-              aria-autocomplete="list"
               value={searchQuery}
-              onFocus={() => setIsSearchFocused(true)}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && searchQuery.trim()) {
-                  recordSearchQuery(searchQuery);
-                  setIsSearchFocused(false);
-                } else if (e.key === 'Escape') {
-                  setIsSearchFocused(false);
-                  searchInputRef.current?.blur();
-                }
+                if (e.key === 'Enter') handleSearchCommit(searchQuery);
               }}
-              placeholder="Search notices or rooms (press /)"
-              className={`w-full sm:w-72 rounded-lg border border-emerald-200/80 bg-emerald-50/35 py-1.5 pl-8 text-xs text-emerald-950 placeholder:text-emerald-900/45 focus:border-emerald-700 focus:bg-white focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-400/45 dark:focus:border-emerald-400 dark:focus:bg-[#041811] ${
-                searchQuery ? 'pr-7' : 'pr-3'
-              }`}
+              placeholder="Search by title, sender, or category..."
+              aria-label="Search notifications by title, sender, or category"
+              className="w-full rounded-lg border border-slate-200 bg-slate-50/70 py-2 pl-9 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-300/45"
             />
             {searchQuery && (
               <button
                 type="button"
-                aria-label="Clear search query"
-                onClick={() => {
-                  setSearchQuery('');
-                  searchInputRef.current?.focus();
-                }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-emerald-700/60 hover:text-emerald-950 dark:text-emerald-400/70 dark:hover:text-emerald-50"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:text-emerald-300/70"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3.5 w-3.5" />
               </button>
             )}
-
-            {isSearchFocused && (
-              <div
-                id="inbox-recent-searches"
-                role="listbox"
-                aria-label="Recent searches"
-                className="absolute left-0 right-0 sm:left-auto sm:right-0 sm:w-72 top-full z-30 mt-1.5 rounded-xl border border-emerald-200 bg-white shadow-lg overflow-hidden dark:border-emerald-800/70 dark:bg-[#061D15]"
-              >
-                <div className="flex items-center justify-between border-b border-emerald-100 bg-emerald-50/60 px-3 py-2 dark:border-emerald-800/60 dark:bg-[#041811]">
-                  <span className="text-[11px] font-semibold text-emerald-900/75 dark:text-emerald-200/80">
-                    Recent Searches
-                  </span>
-                  {recentSearches.length > 0 && (
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={handleClearRecentSearches}
-                      className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-950 dark:text-emerald-400 dark:hover:text-emerald-200"
-                    >
-                      Clear all
-                    </button>
-                  )}
-                </div>
-
-                {recentSearches.length === 0 ? (
-                  <div className="px-3 py-3 text-xs text-emerald-900/60 dark:text-emerald-300/65">
-                    No recent searches yet. Type a keyword or press Enter to save.
-                  </div>
-                ) : (
-                  <ul className="divide-y divide-emerald-100 py-1 dark:divide-emerald-800/50">
-                    {recentSearches.map((query) => (
-                      <li
-                        key={query}
-                        className="flex items-center justify-between gap-2 px-2 py-1 hover:bg-emerald-50/50 dark:hover:bg-[#09291E]"
-                      >
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={
-                            searchQuery.toLowerCase() === query.toLowerCase()
-                          }
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => handleSelectRecentSearch(query)}
-                          className="flex flex-1 items-center gap-2 rounded px-1.5 py-1 text-left text-xs text-emerald-950 dark:text-emerald-50 min-w-0"
-                        >
-                          <Clock
-                            className="h-3.5 w-3.5 text-emerald-700/60 dark:text-emerald-400/60 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span className="truncate font-medium">{query}</span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Remove "${query}" from recent searches`}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => handleRemoveRecentSearch(query)}
-                          className="rounded p-1 text-emerald-700/60 hover:bg-emerald-100 hover:text-emerald-950 dark:text-emerald-400/70 dark:hover:bg-emerald-900/60 dark:hover:text-emerald-50 shrink-0"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
           </div>
+
+          <div className="flex items-center gap-2">
+            <div className="relative flex items-center">
+              <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400 dark:text-emerald-300/70" />
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                aria-label="Filter notifications by date"
+                className="rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-800 tabular-nums focus:border-emerald-600 focus:outline-none dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-100"
+              />
+            </div>
+            {dateFilter && (
+              <button
+                type="button"
+                onClick={() => setDateFilter('')}
+                className="whitespace-nowrap rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-emerald-800/60 dark:text-emerald-200"
+              >
+                Clear Date
+              </button>
+            )}
           </div>
         </div>
 
-        {selectedNotificationIds.length > 0 && (
-          <div
-            role="toolbar"
-            aria-label="Bulk notification actions"
-            className="flex flex-wrap items-center gap-2 border-t border-emerald-100 pt-3 dark:border-emerald-800/60"
-          >
-            <span className="mr-1 text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-              {selectedNotificationIds.length} selected
-            </span>
-            <button type="button" onClick={() => applyBulkAction({ read: false }, 'unread')} className="rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-100">Mark unread</button>
-            <button type="button" onClick={() => applyBulkAction({ starred: true }, 'starred')} className="rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-100">Star selected</button>
-            <button type="button" onClick={() => applyBulkAction({ saved: true }, 'saved')} className="rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-100">Save selected</button>
-            {filterPill === 'trash' ? (
+        {/* Recent search suggestions */}
+        {recentSearches.length > 0 && !searchQuery && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-400 dark:text-emerald-300/60">Recent:</span>
+            {recentSearches.map((term) => (
               <button
+                key={term}
                 type="button"
-                onClick={() => applyBulkAction({ deleted: false }, 'restored')}
-                className="rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-200"
+                onClick={() => setSearchQuery(term)}
+                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-slate-700 hover:bg-slate-100 dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-200"
               >
-                Restore selected
+                {term}
               </button>
-            ) : (
-              <>
-                <button type="button" onClick={() => applyBulkAction({ archived: true }, 'archived')} className="rounded-lg border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-100">Archive selected</button>
-                <button type="button" onClick={() => applyBulkAction({ deleted: true }, 'deleted')} className="rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300">Move to Trash</button>
-              </>
-            )}
-            <button type="button" onClick={exportSelected} className="rounded-lg bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 dark:bg-emerald-600">Export selected</button>
-            <button type="button" onClick={() => setSelectedNotificationIds([])} className="ml-auto rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-500 hover:bg-slate-100 dark:text-emerald-300 dark:hover:bg-emerald-950/50">Clear</button>
+            ))}
           </div>
         )}
+
+        {/* Underline Filter Tabs: All, Unread, Read, High Priority, Archived, Trash */}
+        <div
+          role="tablist"
+          aria-label="Notification status filters"
+          className="mt-3 flex items-center gap-1 overflow-x-auto border-b border-slate-200 dark:border-emerald-900/60"
+        >
+          {FILTER_TABS.map((tab) => {
+            const active = activeFilter === tab;
+            return (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setActiveFilter(tab);
+                  setSelectedIds([]);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold whitespace-nowrap transition-colors ${
+                  active
+                    ? 'border-emerald-700 text-emerald-900 dark:border-emerald-400 dark:text-emerald-200'
+                    : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-emerald-200/65 dark:hover:text-emerald-100'
+                }`}
+              >
+                <span>{tab}</span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 tabular-nums dark:bg-emerald-950/80 dark:text-emerald-300">
+                  {filterCounts[tab]}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {feedback && (
         <div
           role="status"
-          className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-200"
+          className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-700/70 dark:bg-emerald-950/70 dark:text-emerald-100"
         >
-          {feedback}
+          <span>{feedback}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-emerald-700 hover:text-emerald-950 dark:text-emerald-300"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {filterPill === 'history' && (
-        <section className="rounded-xl border border-emerald-200/70 bg-white p-4 dark:border-emerald-800/60 dark:bg-[#061D15]">
-          <h2 className="flex items-center gap-2 font-display text-sm font-bold text-emerald-950 dark:text-emerald-50">
-            <History className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-            Notification history
-          </h2>
-          {notificationEvents.length ? (
-            <ol className="mt-3 divide-y divide-emerald-100 dark:divide-emerald-900/60">
-              {notificationEvents.slice(0, 100).map((event) => {
-                const notice = roleNotices.find((item) => item.id === event.notificationId);
-                return (
-                  <li key={event.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                    <span className="font-medium text-emerald-950 dark:text-emerald-100">
-                      {notice?.title ?? event.notificationId}
-                      <span className="ml-2 text-emerald-700 dark:text-emerald-300">{event.action.replace(/-/g, ' ')}</span>
-                      {event.detail && <span className="ml-2 text-slate-500 dark:text-emerald-200/60">{event.detail}</span>}
-                    </span>
-                    <time className="text-slate-500 dark:text-emerald-200/60">{formatDhakaDateTime(event.occurredAt)}</time>
-                  </li>
-                );
-              })}
-            </ol>
-          ) : (
-            <p className="mt-3 text-xs text-slate-500 dark:text-emerald-200/60">Your notification actions will appear here.</p>
-          )}
-        </section>
-      )}
-
-      <div className={`grid grid-cols-1 items-start gap-5 lg:grid-cols-12 ${filterPill === 'history' ? 'hidden' : ''}`}>
-        <div
-          className={`space-y-2.5 lg:col-span-5 ${
-            mobileReaderOpen ? 'hidden lg:block' : 'block'
-          }`}
+      {/* Main Split Workspace: Left Category Rail + Notification Feed + Reader Pane */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Left Category Rail (8 Enterprise Categories) */}
+        <aside
+          aria-label="Notification categories"
+          className="lg:col-span-3 xl:col-span-2"
         >
-          {filteredNotices.length === 0 ? (
-            <EmptyState
-              icon={Inbox}
-              title="No notices in this view"
-              description="Try switching category pills or clearing your search query."
-              actionLabel="Reset Filters"
-              onAction={() => {
-                setFilterPill('all');
-                setSearchQuery('');
-              }}
-            />
-          ) : (
-            filteredNotices.map((notice) => {
-              const status = notificationStateFor(notice);
-              const isRead = status.read;
-              const isSelected = selectedNotice?.id === notice.id;
-              const isEmergency = notice.priority === 'Emergency';
-
-              return (
-                <div
-                  key={notice.id}
-                  onClick={() => {
-                    if (suppressNextClickRef.current) {
-                      suppressNextClickRef.current = false;
-                      return;
-                    }
-                    handleOpenNotice(notice);
-                  }}
-                  onTouchStart={(event) => {
-                    touchStartXRef.current =
-                      event.changedTouches[0]?.clientX ?? null;
-                  }}
-                  onTouchEnd={(event) => {
-                    const startX = touchStartXRef.current;
-                    const endX = event.changedTouches[0]?.clientX;
-                    touchStartXRef.current = null;
-                    if (startX === null || endX === undefined) return;
-                    const delta = endX - startX;
-                    if (Math.abs(delta) < 70) return;
-                    suppressNextClickRef.current = true;
-                    window.setTimeout(() => {
-                      suppressNextClickRef.current = false;
-                    }, 500);
-                    if (delta > 0) {
-                      onUpdateNotificationAction(
-                        notice.id,
-                        { saved: true },
-                        'saved'
-                      );
-                      flashFeedback('Notification saved for later.');
-                    } else if (delta < -170) {
-                      onUpdateNotificationAction(
-                        notice.id,
-                        { deleted: true },
-                        'deleted'
-                      );
-                      flashFeedback('Notification deleted.');
-                    } else if (delta < -115) {
-                      onUpdateNotificationAction(
-                        notice.id,
-                        { archived: true },
-                        'archived'
-                      );
-                      flashFeedback('Notification archived.');
-                    } else {
-                      onToggleRead(notice.id, activeRole, !isRead);
-                    }
-                  }}
-                  className={`group cursor-pointer rounded-xl border p-3.5 transition-colors ${
-                    isSelected
-                      ? 'border-emerald-700 bg-emerald-50/45 dark:border-emerald-400 dark:bg-[#0B2E22]'
-                      : isEmergency
-                        ? 'border-red-300 bg-red-50/70 hover:bg-red-50 dark:border-red-800/70 dark:bg-red-950/35 dark:hover:bg-red-950/50'
-                        : !isRead
-                          ? 'border-emerald-400 bg-white hover:bg-emerald-50/25 dark:border-emerald-600/80 dark:bg-[#061D15] dark:hover:bg-[#09291E]'
-                          : 'border-emerald-200/70 bg-white hover:bg-emerald-50/35 dark:border-emerald-800/60 dark:bg-[#061D15] dark:hover:bg-[#09291E]/70'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <PriorityBadge priority={notice.priority} />
-                        {status.starred && (
-                          <span className="font-semibold text-amber-700 dark:text-amber-300">Starred</span>
-                        )}
-                        {status.saved && (
-                          <span className="font-semibold text-sky-700 dark:text-sky-300">Saved</span>
-                        )}
-                        {status.pinned && (
-                          <span className="font-semibold text-violet-700 dark:text-violet-300">Pinned</span>
-                        )}
-                        {status.followUp && (
-                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">Action required</span>
-                        )}
-                        {!isRead && (
-                          <>
-                            <span className="font-bold text-emerald-700 dark:text-emerald-400">
-                              Unread
-                            </span>
-                            <span className="text-emerald-300 dark:text-emerald-700" aria-hidden="true">
-                              ·
-                            </span>
-                          </>
-                        )}
-                        <span className="text-emerald-900/65 dark:text-emerald-200/75">{notice.type}</span>
-                        <span className="text-emerald-300 dark:text-emerald-700" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="font-mono text-[11px] text-emerald-900/60 dark:text-emerald-300/65 tabular-nums">
-                          {formatDhakaTimeOnly(
-                            notice.publishedAt || notice.createdAt
-                          )}
-                        </span>
-                      </div>
-
-                      <h2
-                        className={`mt-1.5 font-display text-sm leading-snug ${
-                          !isRead
-                            ? 'font-bold text-emerald-950 dark:text-emerald-50'
-                            : 'font-semibold text-emerald-950/85 dark:text-emerald-100/90'
+          <div className="rounded-xl border border-slate-200 bg-white p-2 shadow-sm dark:border-emerald-800/60 dark:bg-[#061D15]">
+            <div className="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-emerald-300/60">
+              Categories
+            </div>
+            <nav className="flex flex-row gap-1 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible lg:pb-0">
+              {ALL_CATEGORIES.map((cat) => {
+                const Icon = cat.icon;
+                const active = selectedCategory === cat.id;
+                const unread = categoryUnreadCounts[cat.id];
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedCategory(cat.id);
+                      setSelectedIds([]);
+                    }}
+                    className={`flex shrink-0 items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-emerald-900 text-white dark:bg-emerald-700'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-emerald-100/85 dark:hover:bg-[#09291E]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{cat.label}</span>
+                    </span>
+                    {unread > 0 && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                          active
+                            ? 'bg-white/20 text-white'
+                            : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200'
                         }`}
                       >
-                        {notice.title}
-                      </h2>
+                        {unread}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        </aside>
 
-                      <p className="mt-1 text-xs text-emerald-900/65 dark:text-emerald-200/70 line-clamp-2">
-                        {notice.summary}
-                      </p>
+        {/* Center Notification Feed */}
+        <section
+          aria-label="Notification list"
+          className="lg:col-span-4 xl:col-span-4"
+        >
+          <div className="flex h-[680px] flex-col rounded-xl border border-slate-200 bg-white shadow-sm dark:border-emerald-800/60 dark:bg-[#061D15]">
+            {/* Bulk Action Bar */}
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5 dark:border-emerald-800/60">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-emerald-100">
+                <input
+                  type="checkbox"
+                  checked={
+                    filteredItems.length > 0 &&
+                    selectedIds.length === filteredItems.length
+                  }
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedIds(filteredItems.map((i) => i.id));
+                    } else {
+                      setSelectedIds([]);
+                    }
+                  }}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                />
+                <span className="tabular-nums">
+                  {selectedIds.length > 0
+                    ? `${selectedIds.length} selected`
+                    : `${filteredItems.length} item${filteredItems.length === 1 ? '' : 's'}`}
+                </span>
+              </label>
 
-                      {(notice.targeting.rooms.length > 0 ||
-                        getAttachmentsForChannel(notice, 'In-App').length > 0) && (
-                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
-                          {notice.targeting.rooms.length > 0 && (
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin
-                                className="h-3 w-3 text-emerald-700/60 dark:text-emerald-400/70"
-                                aria-hidden="true"
-                              />
-                              {notice.targeting.rooms[0]}
-                            </span>
-                          )}
-                          {getAttachmentsForChannel(notice, 'In-App').length > 0 && (
-                            <span className="inline-flex items-center gap-1">
-                              <Paperclip
-                                className="h-3 w-3 text-emerald-700/60 dark:text-emerald-400/70"
-                                aria-hidden="true"
-                              />
-                              {getAttachmentsForChannel(notice, 'In-App').length} attachment
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
+              {selectedIds.length > 0 && (
+                <div className="flex items-center gap-1">
+                  {activeFilter === 'Trash' ? (
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleRead(notice.id, activeRole, !isRead);
-                      }}
-                      title={isRead ? 'Mark as unread' : 'Mark as read'}
-                      aria-label={
-                        isRead
-                          ? `Mark "${notice.title}" as unread`
-                          : `Mark "${notice.title}" as read`
-                      }
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200/80 bg-white text-emerald-900/70 hover:bg-emerald-50 hover:text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-300/75 dark:hover:bg-[#09291E] dark:hover:text-emerald-50 shrink-0"
+                      onClick={() => void handleBulkAction('restore')}
+                      className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-200"
                     >
-                      {isRead ? (
-                        <MailOpen className="h-3.5 w-3.5" />
-                      ) : (
-                        <Mail className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      )}
+                      <RotateCcw className="h-3 w-3" />
+                      Restore
                     </button>
-                  </div>
-                  <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-emerald-100/80 pt-2 dark:border-emerald-900/60">
-                    <label
-                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:text-emerald-200/70 dark:hover:bg-emerald-950/50"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedNotificationIds.includes(notice.id)}
-                        onChange={() => toggleSelection(notice.id)}
-                        aria-label={`Select ${notice.title}`}
-                        className="accent-emerald-700"
-                      />
-                      Select
-                    </label>
-                    <button
-                      type="button"
-                      aria-label={status.starred ? `Unstar ${notice.title}` : `Star ${notice.title}`}
-                      aria-pressed={status.starred}
-                      title={status.starred ? 'Unstar' : 'Star'}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const next = !status.starred;
-                        onUpdateNotificationAction(
-                          notice.id,
-                          { starred: next },
-                          next ? 'starred' : 'unstarred'
-                        );
-                      }}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                    >
-                      <Star className={`h-4 w-4 ${status.starred ? 'fill-current' : ''}`} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={status.saved ? `Remove ${notice.title} from saved` : `Save ${notice.title} for later`}
-                      aria-pressed={status.saved}
-                      title={status.saved ? 'Remove from saved' : 'Save for later'}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const next = !status.saved;
-                        onUpdateNotificationAction(
-                          notice.id,
-                          { saved: next },
-                          next ? 'saved' : 'unsaved'
-                        );
-                      }}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-sky-700 hover:bg-sky-50 dark:text-sky-300 dark:hover:bg-sky-950/40"
-                    >
-                      <Bookmark className={`h-4 w-4 ${status.saved ? 'fill-current' : ''}`} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={status.pinned ? `Unpin ${notice.title}` : `Pin ${notice.title}`}
-                      aria-pressed={status.pinned}
-                      title={status.pinned ? 'Unpin' : 'Pin'}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const next = !status.pinned;
-                        onUpdateNotificationAction(
-                          notice.id,
-                          { pinned: next },
-                          next ? 'pinned' : 'unpinned'
-                        );
-                      }}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-violet-700 hover:bg-violet-50 dark:text-violet-300 dark:hover:bg-violet-950/40"
-                    >
-                      <Pin className={`h-4 w-4 ${status.pinned ? 'fill-current' : ''}`} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={status.archived ? `Restore ${notice.title} from archive` : `Archive ${notice.title}`}
-                      title={status.archived ? 'Restore from archive' : 'Archive'}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const next = !status.archived;
-                        onUpdateNotificationAction(
-                          notice.id,
-                          { archived: next },
-                          next ? 'archived' : 'unarchived'
-                        );
-                      }}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-emerald-800 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
-                    >
-                      <Archive className="h-4 w-4" />
-                    </button>
-                    {status.deleted ? (
+                  ) : (
+                    <>
                       <button
                         type="button"
-                        aria-label={`Restore ${notice.title} from trash`}
-                        title="Restore from Trash"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onUpdateNotificationAction(
-                            notice.id,
-                            { deleted: false },
-                            'restored'
-                          );
-                          flashFeedback('Notification restored to inbox.');
-                        }}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                        onClick={() => void handleBulkAction('read')}
+                        className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:text-emerald-100"
+                        title="Mark selected as read"
+                      >
+                        Read
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleBulkAction('archive')}
+                        className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:text-emerald-100"
+                        title="Archive selected"
+                      >
+                        Archive
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleBulkAction('delete')}
+                        className="rounded border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300"
+                        title="Delete selected to Trash"
+                      >
+                        Delete
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Feed Items */}
+            <div className="flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-emerald-900/50">
+              {filteredItems.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState
+                    icon={Inbox}
+                    title={
+                      activeFilter === 'Trash'
+                        ? 'Trash is empty'
+                        : 'No matching notifications'
+                    }
+                    description={
+                      activeFilter === 'Trash'
+                        ? `Deleted notifications stay here based on your ${notificationRetentionDays ?? 'unlimited'}-day retention policy.`
+                        : 'Adjust your category, status tab, search text, or date filter.'
+                    }
+                  />
+                </div>
+              ) : (
+                filteredItems.map((item) => {
+                  const isSelected = selectedItem?.id === item.id;
+                  const retentionInfo = item.isDeleted
+                    ? computeRetentionCountdown(
+                        item.deletedAt || item.createdAt,
+                        notificationRetentionDays
+                      )
+                    : null;
+
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => setSelectedItemId(item.id)}
+                      className={`group cursor-pointer px-3.5 py-3 transition-colors ${
+                        isSelected
+                          ? 'bg-emerald-50/80 dark:bg-[#09291E]'
+                          : !item.isRead && !item.isDeleted
+                            ? 'bg-slate-50/60 hover:bg-slate-50 dark:bg-[#041811]/70 dark:hover:bg-[#09291E]/60'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-[#09291E]/40'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(item.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelectItem(item.id)}
+                          aria-label={`Select ${item.title}`}
+                          className="mt-1 h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-emerald-700"
+                        />
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {!item.isRead && !item.isDeleted && (
+                                <span
+                                  aria-label="Unread"
+                                  className="h-2 w-2 shrink-0 rounded-full bg-emerald-600 dark:bg-emerald-400"
+                                />
+                              )}
+                              <span className="truncate text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                {item.category}
+                              </span>
+                              {item.isPinned && !item.isDeleted && (
+                                <Pin className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                              )}
+                            </div>
+                            <span className="shrink-0 text-[11px] text-slate-400 tabular-nums dark:text-emerald-300/60">
+                              {formatDhakaTimeOnly(item.createdAt)}
+                            </span>
+                          </div>
+
+                          <div className="mt-1 flex items-start justify-between gap-2">
+                            <h3
+                              className={`line-clamp-1 text-xs ${
+                                !item.isRead
+                                  ? 'font-bold text-slate-950 dark:text-white'
+                                  : 'font-medium text-slate-700 dark:text-emerald-100/85'
+                              }`}
+                            >
+                              {item.title}
+                            </h3>
+                            {(item.priority === 'Emergency' ||
+                              item.priority === 'High') && (
+                              <PriorityBadge priority={item.priority} />
+                            )}
+                          </div>
+
+                          <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-500 dark:text-emerald-200/70">
+                            {item.summary}
+                          </p>
+
+                          <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400 dark:text-emerald-300/60">
+                            <span className="truncate">{item.senderName}</span>
+                            {retentionInfo && (
+                              <span
+                                className={`font-semibold ${
+                                  retentionInfo.isExpiringSoon
+                                    ? 'text-red-600 dark:text-red-300'
+                                    : 'text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                {retentionInfo.label}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Right Detail Reader Pane */}
+        <section
+          aria-label="Notification reader"
+          className="lg:col-span-5 xl:col-span-6"
+        >
+          <div className="flex h-[680px] flex-col rounded-xl border border-slate-200 bg-white shadow-sm dark:border-emerald-800/60 dark:bg-[#061D15]">
+            {!selectedItem ? (
+              <div className="flex flex-1 items-center justify-center p-8">
+                <EmptyState
+                  icon={MailOpen}
+                  title="Select a notification"
+                  description="Choose any notification from the feed to view full details, attachments, and quick actions."
+                />
+              </div>
+            ) : (
+              <>
+                {/* Reader Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-emerald-800/60">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedItemId(null)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 lg:hidden dark:border-emerald-800 dark:text-emerald-200"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      Back
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleItemReadToggle(selectedItem, !selectedItem.isRead)
+                      }
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-100"
+                    >
+                      {selectedItem.isRead ? (
+                        <>
+                          <Mail className="h-3.5 w-3.5" />
+                          Mark Unread
+                        </>
+                      ) : (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          Mark Read
+                        </>
+                      )}
+                    </button>
+
+                    {!selectedItem.isDeleted && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleItemArchiveToggle(
+                            selectedItem,
+                            !selectedItem.isArchived
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800/60 dark:bg-[#041811] dark:text-emerald-100"
+                      >
+                        {selectedItem.isArchived ? (
+                          <>
+                            <ArchiveRestore className="h-3.5 w-3.5" />
+                            Unarchive
+                          </>
+                        ) : (
+                          <>
+                            <Archive className="h-3.5 w-3.5" />
+                            Archive
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    {selectedItem.isDeleted ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleItemTrashToggle(selectedItem, false)
+                        }
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                         Restore
@@ -1556,825 +1705,576 @@ export function UserInboxPage({
                     ) : (
                       <button
                         type="button"
-                        aria-label={`Move ${notice.title} to trash`}
-                        title="Move to Trash"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onUpdateNotificationAction(
-                            notice.id,
-                            { deleted: true },
-                            'deleted'
-                          );
-                          flashFeedback('Notification moved to trash.');
-                        }}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40"
+                        onClick={() =>
+                          void handleItemTrashToggle(selectedItem, true)
+                        }
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:bg-[#041811] dark:text-red-300"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete
                       </button>
                     )}
-                    <button
-                      type="button"
-                      aria-label={`Snooze ${notice.title} for one hour`}
-                      title="Snooze for 1 hour"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-                        onUpdateNotificationAction(
-                          notice.id,
-                          { snoozedUntil: until, reminderNotifiedAt: null },
-                          'snoozed',
-                          until
-                        );
-                      }}
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 dark:text-emerald-200 dark:hover:bg-emerald-950/40"
-                    >
-                      <Clock className="h-4 w-4" />
-                    </button>
                   </div>
-                </div>
-              );
-            })
-          )}
-        </div>
 
-        <aside
-          id="notification-print-content"
-          className={`rounded-xl border border-emerald-200/70 bg-white p-4 sm:p-5 lg:sticky lg:top-4 lg:col-span-7 dark:border-emerald-800/60 dark:bg-[#061D15] ${
-            mobileReaderOpen ? 'block' : 'hidden lg:block'
-          }`}
-        >
-          {selectedNotice ? (
-            <>
-              <div className="flex items-center justify-between gap-3 border-b border-emerald-100 pb-3 dark:border-emerald-800/60">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      finishReadSession();
-                      setMobileReaderOpen(false);
-                      window.history.replaceState(
-                        null,
-                        '',
-                        `${window.location.pathname}${window.location.search}`
-                      );
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 px-2.5 py-1 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-100 dark:hover:bg-[#09291E] lg:hidden"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                    Back
-                  </button>
-                  <PriorityBadge priority={selectedNotice.priority} />
-                  <span className="text-xs font-medium text-emerald-900/65 dark:text-emerald-200/75">
-                    {selectedNotice.type}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => void handleCopyNoticeContent(selectedNotice)}
-                  aria-label="Copy notice content"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-900 hover:bg-emerald-50/70 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E] whitespace-nowrap"
-                >
-                  <Copy className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                  Copy content
-                </button>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-1.5 border-b border-emerald-100 pb-3 dark:border-emerald-800/60">
-                <button
-                  type="button"
-                  aria-label={selectedNotificationState?.starred ? 'Unstar notification' : 'Star notification'}
-                  aria-pressed={selectedNotificationState?.starred}
-                  onClick={() => {
-                    if (!selectedNotificationState) return;
-                    const next = !selectedNotificationState.starred;
-                    onUpdateNotificationAction(
-                      selectedNotice.id,
-                      { starred: next },
-                      next ? 'starred' : 'unstarred'
-                    );
-                  }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-200 px-2.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-900/70 dark:text-amber-200 dark:hover:bg-amber-950/40"
-                >
-                  <Star className={`h-3.5 w-3.5 ${selectedNotificationState?.starred ? 'fill-current' : ''}`} />
-                  {selectedNotificationState?.starred ? 'Starred' : 'Star'}
-                </button>
-                <button
-                  type="button"
-                  aria-label={selectedNotificationState?.saved ? 'Unsave notification' : 'Save notification for later'}
-                  aria-pressed={selectedNotificationState?.saved}
-                  onClick={() => {
-                    if (!selectedNotificationState) return;
-                    const next = !selectedNotificationState.saved;
-                    onUpdateNotificationAction(
-                      selectedNotice.id,
-                      { saved: next },
-                      next ? 'saved' : 'unsaved'
-                    );
-                  }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-sky-200 px-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-900/70 dark:text-sky-200 dark:hover:bg-sky-950/40"
-                >
-                  <Bookmark className={`h-3.5 w-3.5 ${selectedNotificationState?.saved ? 'fill-current' : ''}`} />
-                  {selectedNotificationState?.saved ? 'Saved' : 'Save'}
-                </button>
-                <button
-                  type="button"
-                  aria-label={selectedNotificationState?.pinned ? 'Unpin notification' : 'Pin notification'}
-                  aria-pressed={selectedNotificationState?.pinned}
-                  onClick={() => {
-                    if (!selectedNotificationState) return;
-                    const next = !selectedNotificationState.pinned;
-                    onUpdateNotificationAction(
-                      selectedNotice.id,
-                      { pinned: next },
-                      next ? 'pinned' : 'unpinned'
-                    );
-                  }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-violet-200 px-2.5 text-xs font-semibold text-violet-800 hover:bg-violet-50 dark:border-violet-900/70 dark:text-violet-200 dark:hover:bg-violet-950/40"
-                >
-                  <Pin className="h-3.5 w-3.5" />
-                  {selectedNotificationState?.pinned ? 'Pinned' : 'Pin'}
-                </button>
-                <button
-                  type="button"
-                  aria-label={selectedNotificationState?.archived ? 'Restore notification from archive' : 'Archive notification'}
-                  onClick={() => {
-                    if (!selectedNotificationState) return;
-                    const next = !selectedNotificationState.archived;
-                    onUpdateNotificationAction(
-                      selectedNotice.id,
-                      { archived: next },
-                      next ? 'archived' : 'unarchived'
-                    );
-                  }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 px-2.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40"
-                >
-                  <Archive className="h-3.5 w-3.5" />
-                  {selectedNotificationState?.archived ? 'Restore' : 'Archive'}
-                </button>
-                {selectedNotificationState?.deleted ? (
-                  <button
-                    type="button"
-                    aria-label="Restore notification from trash"
-                    onClick={() => {
-                      onUpdateNotificationAction(
-                        selectedNotice.id,
-                        { deleted: false },
-                        'restored'
-                      );
-                      flashFeedback('Notification restored to inbox.');
-                    }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Restore to Inbox
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    aria-label="Move notification to trash"
-                    onClick={() => {
-                      onUpdateNotificationAction(
-                        selectedNotice.id,
-                        { deleted: true },
-                        'deleted'
-                      );
-                      flashFeedback('Notification moved to trash.');
-                    }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300 dark:hover:bg-red-950/40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Trash
-                  </button>
-                )}
-                <button
-                  type="button"
-                  aria-label="Copy notification link"
-                  onClick={() => handleCopyNoticeLink(selectedNotice)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-900/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  Copy link
-                </button>
-                <button
-                  type="button"
-                  aria-label="Share notification"
-                  onClick={() => void handleShareNotice(selectedNotice)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-900/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                  Share
-                </button>
-                <button
-                  type="button"
-                  aria-label="Print or save notification as PDF"
-                  onClick={() => handlePrintNotice(selectedNotice)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-900/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40"
-                >
-                  <Printer className="h-3.5 w-3.5" />
-                  Print
-                </button>
-                <button
-                  type="button"
-                  aria-label="Download notification as PDF"
-                  onClick={() => handlePrintNotice(selectedNotice)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-900/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40"
-                >
-                  <FileDown className="h-3.5 w-3.5" />
-                  Save as PDF
-                </button>
-              </div>
-
-              <h3 className="mt-3 font-display text-lg font-bold text-emerald-950 dark:text-emerald-50 leading-snug">
-                {selectedNotice.title}
-              </h3>
-
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-emerald-900/60 dark:text-emerald-300/65">
-                <span>
-                  From{' '}
-                  <strong className="text-emerald-950 dark:text-emerald-100">
-                    {selectedNotice.senderName}
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
-                  {formatDhakaDateTime(
-                    selectedNotice.publishedAt || selectedNotice.createdAt
-                  )}
-                </span>
-              </div>
-
-              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-emerald-200/60">
-                <span>Views: {selectedNotificationState?.viewCount ?? 0}</span>
-                <span>Read time: {selectedNotificationState?.readTimeSeconds ?? 0}s</span>
-                <span>
-                  Last opened:{' '}
-                  {selectedNotificationState?.lastOpenedAt
-                    ? formatDhakaDateTime(selectedNotificationState.lastOpenedAt)
-                    : 'Not viewed'}
-                </span>
-              </div>
-
-              <div className="mt-4 rounded-lg bg-emerald-50/40 p-4 text-sm leading-relaxed text-emerald-950 dark:bg-[#041811] dark:text-emerald-100 whitespace-pre-line">
-                {selectedNotice.body}
-              </div>
-
-              <div className="mt-4 rounded-lg border border-emerald-100 p-3 dark:border-emerald-900/60">
-                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-                  <Tag className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-                  Personal labels
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  {selectedNotificationState?.labels.map((label) => (
-                    <span key={label} className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-100">
-                      {label}
-                      <button
-                        type="button"
-                        aria-label={`Remove label ${label}`}
-                        onClick={() => handleRemoveLabel(selectedNotice, label)}
-                        className="rounded-full text-emerald-700 hover:text-red-700 dark:text-emerald-300 dark:hover:text-red-300"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))}
-                  <form
-                    className="flex min-w-0 flex-1 items-center gap-1.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      handleAddLabel(selectedNotice);
-                    }}
-                  >
-                    <input
-                      value={labelDraft}
-                      onChange={(event) => setLabelDraft(event.target.value)}
-                      maxLength={32}
-                      aria-label="Add custom notification label"
-                      placeholder="Add a label"
-                      className="min-h-8 min-w-0 flex-1 rounded-md border border-emerald-200 px-2 text-xs dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-                    />
-                    <button type="submit" className="rounded-md bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 dark:bg-emerald-600">Add</button>
-                  </form>
-                </div>
-              </div>
-
-              <div className="mt-3 grid gap-3 rounded-lg border border-emerald-100 p-3 sm:grid-cols-2 dark:border-emerald-900/60">
-                <div>
-                  <label className="flex items-center gap-2 text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selectedNotificationState?.followUp)}
-                      onChange={(event) => {
-                        const followUp = event.target.checked;
-                        const parsedDue = followUpDueAt
-                          ? new Date(followUpDueAt)
-                          : null;
-                        const validDueIso =
-                          parsedDue && !Number.isNaN(parsedDue.getTime())
-                            ? parsedDue.toISOString()
-                            : null;
-                        onUpdateNotificationAction(
-                          selectedNotice.id,
-                          {
-                            followUp,
-                            dueAt: followUp ? validDueIso : null,
-                          },
-                          followUp ? 'follow-up-set' : 'follow-up-cleared'
-                        );
-                      }}
-                      className="accent-emerald-700"
-                    />
-                    Flag for follow-up
-                  </label>
-                  <label className="mt-2 block text-[11px] font-medium text-slate-600 dark:text-emerald-200/65">
-                    Due date
-                    <input
-                      type="datetime-local"
-                      value={followUpDueAt}
-                      onChange={(event) => setFollowUpDueAt(event.target.value)}
-                      onBlur={() => {
-                        if (!selectedNotificationState?.followUp || !followUpDueAt) return;
-                        const parsedDue = new Date(followUpDueAt);
-                        if (Number.isNaN(parsedDue.getTime())) return;
-                        onUpdateNotificationAction(
-                          selectedNotice.id,
-                          { dueAt: parsedDue.toISOString() },
-                          'follow-up-set',
-                          followUpDueAt
-                        );
-                      }}
-                      className="mt-1 block min-h-8 w-full rounded-md border border-emerald-200 px-2 text-xs dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-                    />
-                  </label>
-                  {selectedNotificationState?.dueAt && (
-                    <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
-                      Due {formatDhakaDateTime(selectedNotificationState.dueAt)}
-                    </p>
-                  )}
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-                    Snooze reminder
-                    <select
-                      value={snoozeChoice}
-                      onChange={(event) => setSnoozeChoice(event.target.value)}
-                      className="mt-1 block min-h-8 w-full rounded-md border border-emerald-200 px-2 text-xs font-normal dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-                    >
-                      <option value="1h">1 hour</option>
-                      <option value="3h">3 hours</option>
-                      <option value="tomorrow">Tomorrow at 9:00 AM</option>
-                      <option value="next-week">Next week</option>
-                      <option value="custom">Custom date &amp; time</option>
-                    </select>
-                  </label>
-                  {snoozeChoice === 'custom' && (
-                    <input
-                      type="datetime-local"
-                      aria-label="Custom snooze date and time"
-                      value={customSnooze}
-                      onChange={(event) => setCustomSnooze(event.target.value)}
-                      className="mt-2 block min-h-8 w-full rounded-md border border-emerald-200 px-2 text-xs dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-                    />
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => handleSnooze(selectedNotice)} className="rounded-md bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 dark:bg-emerald-600">Set reminder</button>
-                    {selectedNotificationState?.snoozedUntil && (
+                  <div className="flex items-center gap-1">
+                    {selectedItem.sourceKind !== 'cloud-alert' && selectedState && (
                       <>
-                        <span className="text-[10px] text-slate-500 dark:text-emerald-200/60">
-                          Until {formatDhakaDateTime(selectedNotificationState.snoozedUntil)}
-                        </span>
                         <button
                           type="button"
-                          onClick={() => onUpdateNotificationAction(
-                            selectedNotice.id,
-                            { snoozedUntil: null, reminderNotifiedAt: null },
-                            'unsnoozed'
-                          )}
-                          className="text-xs font-semibold text-red-700 dark:text-red-300"
+                          onClick={() =>
+                            onUpdateNotificationAction(
+                              selectedItem.stateKey,
+                              { starred: !selectedState.starred },
+                              selectedState.starred ? 'unstarred' : 'starred'
+                            )
+                          }
+                          title={selectedState.starred ? 'Unstar' : 'Star'}
+                          className={`rounded-lg border p-1.5 ${
+                            selectedState.starred
+                              ? 'border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              : 'border-slate-200 text-slate-500 hover:bg-slate-50 dark:border-emerald-800/60 dark:text-emerald-200/70'
+                          }`}
                         >
-                          Clear
+                          <Star className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateNotificationAction(
+                              selectedItem.stateKey,
+                              { pinned: !selectedState.pinned },
+                              selectedState.pinned ? 'unpinned' : 'pinned'
+                            )
+                          }
+                          title={selectedState.pinned ? 'Unpin' : 'Pin to top'}
+                          className={`rounded-lg border p-1.5 ${
+                            selectedState.pinned
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'border-slate-200 text-slate-500 hover:bg-slate-50 dark:border-emerald-800/60 dark:text-emerald-200/70'
+                          }`}
+                        >
+                          <Pin className="h-3.5 w-3.5" />
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyText(
+                          `${selectedItem.title}\n${selectedItem.senderName} · ${formatDhakaDateTime(selectedItem.createdAt)}\n\n${selectedItem.body}`,
+                          'Notification copied to clipboard.',
+                          selectedItem.sourceKind !== 'cloud-alert'
+                            ? selectedItem.stateKey
+                            : undefined
+                        )
+                      }
+                      title="Copy text"
+                      className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 dark:border-emerald-800/60 dark:text-emerald-200/70"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      title="Print"
+                      className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 dark:border-emerald-800/60 dark:text-emerald-200/70"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
-              </div>
 
-              <div className="mt-3 rounded-lg border border-emerald-100 p-3 dark:border-emerald-900/60">
-                <label className="block text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-                  Draft response
-                  <textarea
-                    rows={2}
-                    maxLength={1000}
-                    value={draftResponse}
-                    onChange={(event) => setDraftResponse(event.target.value)}
-                    placeholder="Keep a private response draft for this notice."
-                    className="mt-1.5 block w-full resize-y rounded-md border border-emerald-200 bg-white p-2 text-xs font-normal dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
-                  />
-                </label>
-                <button type="button" onClick={() => saveDraftResponse(selectedNotice)} className="mt-2 rounded-md border border-emerald-200 px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-100 dark:hover:bg-emerald-950/40">Save draft</button>
-              </div>
-
-              <div className="mt-4 space-y-2 text-xs">
-                {selectedNotice.targeting.rooms.length > 0 && (
-                  <div className="flex items-start gap-2">
-                    <Building2 className="mt-0.5 h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                    <div>
-                      <span className="font-semibold text-emerald-950 dark:text-emerald-100">
-                        Rooms:{' '}
-                      </span>
-                      <span className="text-emerald-900/70 dark:text-emerald-200/80">
-                        {selectedNotice.targeting.rooms.join(', ')}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {selectedNotice.targeting.competitions.length > 0 && (
-                  <div className="flex items-start gap-2">
-                    <Trophy className="mt-0.5 h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                    <div>
-                      <span className="font-semibold text-emerald-950 dark:text-emerald-100">
-                        Competitions:{' '}
-                      </span>
-                      <span className="text-emerald-900/70 dark:text-emerald-200/80">
-                        {selectedNotice.targeting.competitions.join(', ')}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  <span className="font-semibold text-emerald-950 dark:text-emerald-100 mr-1">
-                    Channels:
-                  </span>
-                  {selectedNotice.channels.map((ch) => (
-                    <ChannelPill key={ch} channel={ch} compact />
-                  ))}
-                </div>
-              </div>
-
-              {getAttachmentsForChannel(selectedNotice, 'In-App').length > 0 && (
-                <div className="mt-4 border-t border-emerald-100 pt-3 dark:border-emerald-800/60">
-                  <div className="text-xs font-semibold text-emerald-950 dark:text-emerald-100 mb-2">
-                    Attachments
-                  </div>
-                  <div className="space-y-1.5">
-                    {getAttachmentsForChannel(selectedNotice, 'In-App').map((att) => (
-                      <div
-                        key={att.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200/80 bg-emerald-50/45 px-3 py-2 text-xs dark:border-emerald-800/70 dark:bg-[#041811]"
+                {/* Reader Content */}
+                <div className="flex-1 space-y-5 overflow-y-auto p-5">
+                  {selectedItem.isDeleted && (
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200">
+                      <div className="flex items-center gap-2">
+                        <Clock className="h-4 w-4 shrink-0" />
+                        <span>
+                          <strong>In Trash:</strong>{' '}
+                          {
+                            computeRetentionCountdown(
+                              selectedItem.deletedAt || selectedItem.createdAt,
+                              notificationRetentionDays
+                            ).label
+                          }
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleItemTrashToggle(selectedItem, false)
+                        }
+                        className="shrink-0 rounded bg-amber-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Paperclip className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                          <span className="font-semibold text-emerald-950 dark:text-emerald-50 truncate">
-                            {att.fileName}
-                          </span>
-                          <span className="text-emerald-900/60 dark:text-emerald-300/65 shrink-0">
-                            {att.fileSizeLabel}
-                          </span>
+                        Restore Now
+                      </button>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
+                        {selectedItem.category}
+                      </span>
+                      <PriorityBadge priority={selectedItem.priority} />
+                      {selectedItem.announcement ? (
+                        selectedItem.announcement.channels.map((ch) => (
+                          <ChannelPill key={ch} channel={ch} />
+                        ))
+                      ) : (
+                        <span className="rounded border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-emerald-800/60 dark:text-emerald-200/75">
+                          {selectedItem.channel}
+                        </span>
+                      )}
+                    </div>
+
+                    <h2 className="mt-2.5 text-xl font-bold leading-snug text-slate-950 dark:text-emerald-50">
+                      {selectedItem.title}
+                    </h2>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-emerald-200/70">
+                      <span>
+                        From:{' '}
+                        <strong className="text-slate-800 dark:text-emerald-100">
+                          {selectedItem.senderName}
+                        </strong>
+                        {selectedItem.senderRole
+                          ? ` (${selectedItem.senderRole})`
+                          : ''}
+                      </span>
+                      <span className="tabular-nums">
+                        {formatDhakaDateTime(selectedItem.createdAt)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Metadata Summary Grid */}
+                  {selectedItem.metadata && selectedItem.metadata.length > 0 && (
+                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs sm:grid-cols-3 dark:border-emerald-800/60 dark:bg-[#041811]">
+                      {selectedItem.metadata.map((m) => (
+                        <div key={m.label}>
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-emerald-300/60">
+                            {m.label}
+                          </div>
+                          <div className="mt-0.5 font-semibold text-slate-800 dark:text-emerald-100">
+                            {m.value}
+                          </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          {att.dataUrl && (
-                            <a
-                              href={att.dataUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={() => handleAttachmentView(selectedNotice.id, att.id, att.fileName)}
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
-                            >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                              Open
-                            </a>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Body Text */}
+                  <div className="whitespace-pre-line text-sm leading-relaxed text-slate-800 dark:text-emerald-50/90">
+                    {selectedItem.body}
+                  </div>
+
+                  {/* Announcement Specific Venue / Schedule / Links / Attachments */}
+                  {selectedItem.announcement && (
+                    <>
+                      {(selectedItem.announcement.targeting.rooms.length > 0 ||
+                        selectedItem.announcement.targeting.eventSessions
+                          .length > 0) && (
+                        <div className="flex flex-wrap gap-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 text-xs text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-100">
+                          {selectedItem.announcement.targeting.rooms.length >
+                            0 && (
+                            <span className="inline-flex items-center gap-1.5 font-semibold">
+                              <MapPin className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                              {selectedItem.announcement.targeting.rooms.join(
+                                ', '
+                              )}
+                            </span>
                           )}
+                          {selectedItem.announcement.targeting.eventSessions
+                            .length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 font-semibold">
+                              <Clock className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                              {selectedItem.announcement.targeting.eventSessions.join(
+                                ', '
+                              )}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {selectedItem.announcement.actionLabel && (
+                        <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
-                            onClick={() => handleAttachmentDownload(selectedNotice.id, att)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+                            onClick={() => {
+                              onTrackClick(selectedItem.announcement!.id);
+                              const url = selectedItem.announcement!.actionUrl;
+                              if (url && url.startsWith('http')) {
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.target = '_blank';
+                                a.rel = 'noopener noreferrer';
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                              } else {
+                                flashFeedback(
+                                  `Opened "${selectedItem.announcement!.actionLabel}"`
+                                );
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-800 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500"
                           >
-                            <Download className="h-3.5 w-3.5" />
-                            Download
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            {selectedItem.announcement.actionLabel}
                           </button>
                         </div>
+                      )}
+
+                      {selectedAttachments.length > 0 && (
+                        <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-emerald-900/50">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-emerald-300/70">
+                            Attachments ({selectedAttachments.length})
+                          </h4>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {selectedAttachments.map((att) => (
+                              <div
+                                key={att.id}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-xs dark:border-emerald-800/60 dark:bg-[#041811]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-semibold text-slate-900 dark:text-emerald-50">
+                                    {att.fileName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 tabular-nums dark:text-emerald-300/65">
+                                    {att.fileSizeLabel} · {att.fileType}
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAttachmentView(
+                                        selectedItem.announcement!.id,
+                                        att
+                                      )
+                                    }
+                                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
+                                  >
+                                    Open
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAttachmentDownload(
+                                        selectedItem.announcement!.id,
+                                        att
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-800 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                  >
+                                    <Download className="h-3 w-3" />
+                                    Save
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {/* Personal Labels & Follow-Up for Announcement / Event Items */}
+                  {selectedItem.sourceKind !== 'cloud-alert' && selectedState && (
+                    <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-emerald-900/50">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Tag className="h-3.5 w-3.5 text-slate-400" />
+                        {selectedState.labels.map((label) => (
+                          <span
+                            key={label}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200"
+                          >
+                            {label}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateNotificationAction(
+                                  selectedItem.stateKey,
+                                  {
+                                    labels: selectedState.labels.filter(
+                                      (l) => l !== label
+                                    ),
+                                  },
+                                  'label-removed',
+                                  label
+                                )
+                              }
+                              aria-label={`Remove label ${label}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const trimmed = labelInput.trim();
+                            if (!trimmed) return;
+                            if (!selectedState.labels.includes(trimmed)) {
+                              onUpdateNotificationAction(
+                                selectedItem.stateKey,
+                                { labels: [...selectedState.labels, trimmed] },
+                                'label-added',
+                                trimmed
+                              );
+                            }
+                            setLabelInput('');
+                          }}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <input
+                            type="text"
+                            value={labelInput}
+                            onChange={(e) => setLabelInput(e.target.value)}
+                            placeholder="Add tag..."
+                            className="h-6 w-28 rounded border border-slate-200 px-2 text-[11px] text-slate-800 focus:border-emerald-600 focus:outline-none dark:border-emerald-800 dark:bg-[#041811] dark:text-emerald-100"
+                          />
+                        </form>
                       </div>
-                    ))}
-                  </div>
+                    </div>
+                  )}
                 </div>
-              )}
-
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-emerald-100 pt-3 dark:border-emerald-800/60">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onToggleRead(
-                      selectedNotice.id,
-                      activeRole,
-                      !isNotificationRead(selectedNotice)
-                    )
-                  }
-                  className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50/70 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E]"
-                >
-                  {isNotificationRead(selectedNotice)
-                    ? 'Mark as Unread'
-                    : 'Mark as Read'}
-                </button>
-
-                {selectedNotice.actionLabel && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleActionLink(
-                        selectedNotice.id,
-                        selectedNotice.actionLabel || 'Open'
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#064E3B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#053D2E] dark:bg-emerald-600 dark:hover:bg-emerald-500"
-                  >
-                    {selectedNotice.actionLabel}
-                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-
-              {notificationEvents.some(
-                (event) => event.notificationId === selectedNotice.id
-              ) && (
-                <section className="mt-4 border-t border-emerald-100 pt-3 dark:border-emerald-800/60">
-                  <h4 className="flex items-center gap-2 text-xs font-semibold text-emerald-950 dark:text-emerald-100">
-                    <History className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-                    Interaction history
-                  </h4>
-                  <ol className="mt-2 space-y-1.5">
-                    {notificationEvents
-                      .filter((event) => event.notificationId === selectedNotice.id)
-                      .sort(
-                        (a, b) =>
-                          Date.parse(b.occurredAt) - Date.parse(a.occurredAt)
-                      )
-                      .slice(0, 5)
-                      .map((event) => (
-                        <li key={event.id} className="flex flex-wrap justify-between gap-2 text-[10px] text-slate-500 dark:text-emerald-200/60">
-                          <span className="capitalize">{event.action.replace(/-/g, ' ')}{event.detail ? ` · ${event.detail}` : ''}</span>
-                          <time className="font-mono tabular-nums">{formatDhakaDateTime(event.occurredAt)}</time>
-                        </li>
-                      ))}
-                  </ol>
-                </section>
-              )}
-            </>
-          ) : (
-            <EmptyState
-              icon={Inbox}
-              title="No notice selected"
-              description="Select any announcement on the left to read full instructions, room context, and attachments."
-            />
-          )}
-        </aside>
+              </>
+            )}
+          </div>
+        </section>
       </div>
 
-      {/* Slide-over Preferences Drawer */}
-      {preferencesOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <div
-            className="fixed inset-0 bg-[#02160F]/55 dark:bg-black/70"
-            onClick={() => setPreferencesOpen(false)}
-            aria-hidden="true"
-          />
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-label="Notification Preferences Drawer"
-            className="relative z-10 flex h-full w-full max-w-xl flex-col bg-white shadow-2xl dark:bg-[#061D15] dark:border-l dark:border-emerald-800/60"
-          >
-            <div className="flex items-center justify-between border-b border-emerald-900/60 bg-[#042419] px-5 py-4 text-white dark:bg-[#031A12] dark:border-emerald-800/60">
-              <div>
-                <h2 className="font-display text-base font-bold">
-                  Notification Preferences ({activeRole})
-                </h2>
-                <p className="text-[11px] text-emerald-100/75">
-                  {activeUser.fullName} · {activeUser.email}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPreferencesOpen(false)}
-                aria-label="Close preferences drawer"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-emerald-100/75 hover:bg-emerald-900/50 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              <div className="flex items-center justify-between gap-2">
-                {prefsSavedBanner ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                    <Check className="h-3.5 w-3.5" />
-                    Preferences saved
-                  </span>
-                ) : (
-                  <span className="text-xs text-emerald-900/60 dark:text-emerald-300/65">
-                    Changes take effect immediately
-                  </span>
-                )}
+      {/* Unified Notification Preferences Modal (Channels, Sound, Popup, Email, Browser, Matrix) */}
+      <Modal
+        open={prefsDrawerOpen}
+        onClose={() => setPrefsDrawerOpen(false)}
+        title="Notification Preferences"
+        subtitle="Configure Sound, Popup alerts, Email alerts, Browser notifications, and per-type delivery."
+        maxWidthClass="max-w-3xl"
+        footer={
+          <div className="flex w-full items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onResetPreferences}
+              className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:text-emerald-200"
+            >
+              Reset Channel Matrix
+            </button>
+            <button
+              type="button"
+              onClick={() => setPrefsDrawerOpen(false)}
+              className="rounded-lg bg-emerald-800 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              Done
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="flex items-center gap-2 border-b border-slate-200 dark:border-emerald-800/60">
+            {(
+              [
+                { id: 'channels', label: 'Delivery Channels', icon: Bell },
+                { id: 'sound', label: 'Sounds & Alerts', icon: Volume2 },
+                { id: 'matrix', label: 'Category Matrix', icon: Settings2 },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = prefsTab === tab.id;
+              return (
                 <button
+                  key={tab.id}
                   type="button"
-                  onClick={() => {
-                    onResetPreferences();
-                    flashPrefsSaved();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50/70 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-100 dark:hover:bg-[#09291E]"
+                  onClick={() => setPrefsTab(tab.id)}
+                  className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold ${
+                    active
+                      ? 'border-emerald-700 text-emerald-900 dark:border-emerald-400 dark:text-emerald-200'
+                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-emerald-300/70'
+                  }`}
                 >
-                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  Reset Defaults
+                  <Icon className="h-3.5 w-3.5" />
+                  {tab.label}
                 </button>
-              </div>
+              );
+            })}
+          </div>
 
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-4 rounded-xl border border-emerald-200/70 p-4 dark:border-emerald-800/60 dark:bg-[#041811]">
-                  <div className="flex items-start gap-3">
-                    <BellRing className="mt-0.5 h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                    <div>
-                      <div className="text-xs font-bold text-emerald-950 dark:text-emerald-50">
-                        Browser &amp; Device Push Alerts
-                      </div>
-                      <p className="text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
-                        Instant room updates, competition countdowns, and lunch alerts.
-                      </p>
+          {prefsTab === 'channels' && (
+            <div className="divide-y divide-slate-100 dark:divide-emerald-900/50">
+              {[
+                {
+                  key: 'soundEnabled' as const,
+                  label: 'Notification Sound',
+                  desc: 'Play real-time audio chimes when new alerts arrive.',
+                  checked: enterpriseNotificationPrefs.soundEnabled,
+                },
+                {
+                  key: 'inApp' as const,
+                  label: 'Popup Alerts (In-App Toast)',
+                  desc: 'Show instant real-time popup banners in the workspace.',
+                  checked: enterpriseNotificationPrefs.inApp,
+                },
+                {
+                  key: 'email' as const,
+                  label: 'Email Alerts',
+                  desc: 'Deliver critical announcements and approval updates via email.',
+                  checked: enterpriseNotificationPrefs.email,
+                },
+                {
+                  key: 'push' as const,
+                  label: 'Browser Notifications',
+                  desc: 'Display native desktop / browser notifications while tab is open.',
+                  checked: enterpriseNotificationPrefs.push,
+                },
+                {
+                  key: 'securityAlerts' as const,
+                  label: 'Security & Role Alerts',
+                  desc: 'Always alert immediately on role changes, approvals, and security audits.',
+                  checked: enterpriseNotificationPrefs.securityAlerts,
+                },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-4 py-3"
+                >
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-emerald-50">
+                      {item.label}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-emerald-200/70">
+                      {item.desc}
                     </div>
                   </div>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={preferences.browserPushEnabled}
-                    onClick={() => {
-                      onUpdatePreferences({
-                        ...preferences,
-                        browserPushEnabled: !preferences.browserPushEnabled,
-                      });
-                      flashPrefsSaved();
-                    }}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                      preferences.browserPushEnabled
-                        ? 'bg-emerald-700 dark:bg-emerald-500'
-                        : 'bg-emerald-200 dark:bg-emerald-900'
+                    aria-checked={item.checked}
+                    onClick={() =>
+                      updateEnterprisePref({ [item.key]: !item.checked })
+                    }
+                    className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition-colors ${
+                      item.checked
+                        ? 'bg-emerald-600 dark:bg-emerald-400'
+                        : 'bg-slate-300 dark:bg-emerald-900'
                     }`}
                   >
                     <span
-                      className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                        preferences.browserPushEnabled
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
+                      className={`h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
+                        item.checked ? 'translate-x-5' : ''
                       }`}
                     />
                   </button>
                 </div>
+              ))}
+            </div>
+          )}
 
-                <div className="rounded-xl border border-emerald-200/70 p-4 space-y-3 dark:border-emerald-800/60 dark:bg-[#041811]">
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="flex items-start gap-3">
-                      <Moon className="mt-0.5 h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                      <div>
-                        <div className="text-xs font-bold text-emerald-950 dark:text-emerald-50">
-                          Quiet Hours (GMT+6)
-                        </div>
-                        <p className="text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
-                          Mute non-urgent SMS/Push overnight. Emergency Alerts always bypass.
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={preferences.quietHoursEnabled}
-                      onClick={() => {
-                        onUpdatePreferences({
-                          ...preferences,
-                          quietHoursEnabled: !preferences.quietHoursEnabled,
-                        });
-                        flashPrefsSaved();
-                      }}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                        preferences.quietHoursEnabled
-                          ? 'bg-emerald-700 dark:bg-emerald-500'
-                          : 'bg-emerald-200 dark:bg-emerald-900'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                          preferences.quietHoursEnabled
-                            ? 'translate-x-5'
-                            : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
+          {prefsTab === 'sound' && (
+            <NotificationPreferencesPanel
+              preferences={enterpriseNotificationPrefs}
+              onChangePreferences={(next) =>
+                onUpdateEnterpriseNotificationPrefs?.(next)
+              }
+              onTestPopup={onTestNotificationToast}
+            />
+          )}
 
-                  <div className="flex items-center gap-3 text-xs">
-                    <label className="flex items-center gap-1.5 text-emerald-900/75 dark:text-emerald-200/80">
-                      From
-                      <input
-                        type="time"
-                        disabled={!preferences.quietHoursEnabled}
-                        value={preferences.quietHoursStart}
-                        onChange={(e) => {
-                          onUpdatePreferences({
-                            ...preferences,
-                            quietHoursStart: e.target.value,
-                          });
-                          flashPrefsSaved();
-                        }}
-                        className="rounded border border-emerald-200 px-2 py-1 font-mono text-xs text-emerald-950 focus:border-emerald-700 focus:outline-none disabled:opacity-50 dark:border-emerald-800/70 dark:bg-[#061D15] dark:text-emerald-50 dark:focus:border-emerald-400"
-                      />
-                    </label>
-                    <label className="flex items-center gap-1.5 text-emerald-900/75 dark:text-emerald-200/80">
-                      To
-                      <input
-                        type="time"
-                        disabled={!preferences.quietHoursEnabled}
-                        value={preferences.quietHoursEnd}
-                        onChange={(e) => {
-                          onUpdatePreferences({
-                            ...preferences,
-                            quietHoursEnd: e.target.value,
-                          });
-                          flashPrefsSaved();
-                        }}
-                        className="rounded border border-emerald-200 px-2 py-1 font-mono text-xs text-emerald-950 focus:border-emerald-700 focus:outline-none disabled:opacity-50 dark:border-emerald-800/70 dark:bg-[#061D15] dark:text-emerald-50 dark:focus:border-emerald-400"
-                      />
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-emerald-200/70 overflow-hidden dark:border-emerald-800/60">
-                <div className="flex items-center justify-between border-b border-emerald-100 bg-emerald-50/50 px-4 py-3 dark:border-emerald-800/60 dark:bg-[#041811]">
-                  <span className="text-xs font-bold text-emerald-950 dark:text-emerald-50">
-                    Channel Matrix by Category
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-red-700 dark:text-red-400">
-                    <ShieldAlert className="h-3 w-3" />
-                    Emergency locked
-                  </span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-emerald-100 bg-white text-[11px] font-semibold text-emerald-900/65 dark:border-emerald-800/60 dark:bg-[#061D15] dark:text-emerald-300/75">
-                        <th className="px-3 py-2.5">Category</th>
-                        {ALL_CHANNELS.map((ch) => (
-                          <th key={ch} className="px-2 py-2.5 text-center">
-                            {ch === 'Push Notification'
-                              ? 'Push'
-                              : ch === 'Web Notification'
-                                ? 'Web'
-                                : ch}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-emerald-100 dark:divide-emerald-800/50">
-                      {ALL_NOTIFICATION_TYPES.map((type) => {
-                        const isEmergency = type === 'Emergency Alert';
+          {prefsTab === 'matrix' && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 dark:border-emerald-800/60 dark:text-emerald-300/75">
+                    <th className="py-2 pr-3 font-semibold">Alert Type</th>
+                    {ALL_CHANNELS.map((ch) => (
+                      <th key={ch} className="px-2 py-2 text-center font-semibold">
+                        {ch}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-emerald-900/50">
+                  {ALL_NOTIFICATION_TYPES.map((type) => (
+                    <tr key={type}>
+                      <td className="py-2.5 pr-3 font-medium text-slate-800 dark:text-emerald-100">
+                        {type}
+                      </td>
+                      {ALL_CHANNELS.map((ch) => {
+                        const enabled =
+                          preferences.channelsByType[type]?.[ch] ?? false;
                         return (
-                          <tr key={type} className="hover:bg-emerald-50/40 dark:hover:bg-[#09291E]/70">
-                            <td className="px-3 py-2.5 font-semibold text-emerald-950 dark:text-emerald-100 whitespace-nowrap">
-                              {type}
-                            </td>
-                            {ALL_CHANNELS.map((ch) => {
-                              const checked =
-                                preferences.channelsByType[type]?.[ch] ?? false;
-                              const locked =
-                                isEmergency && (ch === 'In-App' || ch === 'SMS');
-                              return (
-                                <td key={ch} className="px-2 py-2.5 text-center">
-                                  <input
-                                    type="checkbox"
-                                    aria-label={`${type} via ${ch}`}
-                                    checked={locked ? true : checked}
-                                    disabled={locked}
-                                    onChange={() => toggleMatrixCell(type, ch)}
-                                    className="h-4 w-4 cursor-pointer accent-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
-                                  />
-                                </td>
-                              );
-                            })}
-                          </tr>
+                          <td key={ch} className="px-2 py-2.5 text-center">
+                            <input
+                              type="checkbox"
+                              checked={enabled}
+                              onChange={() => toggleMatrixCell(type, ch)}
+                              aria-label={`${type} via ${ch}`}
+                              className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                            />
+                          </td>
                         );
                       })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-          </aside>
+          )}
         </div>
-      )}
+      </Modal>
 
-      {/* Quick Actions Floating Menu */}
+      {/* Personal Notification Activity History Modal */}
+      <Modal
+        open={activityDrawerOpen}
+        onClose={() => setActivityDrawerOpen(false)}
+        title="Notification Activity Timeline"
+        subtitle="Audit log of personal read, archive, restore, and delete actions."
+        footer={
+          <button
+            type="button"
+            onClick={() => setActivityDrawerOpen(false)}
+            className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:text-emerald-100"
+          >
+            Close
+          </button>
+        }
+      >
+        <div className="max-h-96 space-y-2 overflow-y-auto text-xs">
+          {notificationEvents.length === 0 ? (
+            <p className="py-8 text-center text-slate-500 dark:text-emerald-300/65">
+              No personal notification actions recorded yet.
+            </p>
+          ) : (
+            notificationEvents.slice(0, 60).map((evt) => (
+              <div
+                key={evt.id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2 dark:border-emerald-800/60 dark:bg-[#041811]"
+              >
+                <div>
+                  <span className="font-semibold text-slate-900 dark:text-emerald-50">
+                    {evt.action}
+                  </span>
+                  {evt.detail && (
+                    <span className="ml-2 text-slate-500 dark:text-emerald-300/70">
+                      ({evt.detail})
+                    </span>
+                  )}
+                </div>
+                <span className="shrink-0 text-[11px] text-slate-400 tabular-nums dark:text-emerald-300/60">
+                  {formatDhakaDateTime(evt.occurredAt)}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
+
+      {/* Floating Quick Actions Menu (Incident, Event Info, Contact Organizer, Support History) */}
       <div
         ref={quickMenuRef}
-        className="fixed bottom-6 right-6 z-30 flex flex-col items-end gap-2.5"
+        className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-2 print:hidden"
       >
         {quickMenuOpen && (
           <div
@@ -2392,8 +2292,8 @@ export function UserInboxPage({
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-emerald-950 hover:bg-red-50 hover:text-red-800 dark:text-emerald-100 dark:hover:bg-red-950/60 dark:hover:text-red-200"
             >
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-red-50 text-red-600 dark:bg-red-950/70 dark:text-red-400 shrink-0">
-                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-red-50 text-red-600 dark:bg-red-950/70 dark:text-red-400">
+                <AlertTriangle className="h-3.5 w-3.5" />
               </span>
               <span>Report Incident</span>
             </button>
@@ -2407,8 +2307,8 @@ export function UserInboxPage({
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-emerald-950 hover:bg-emerald-50/70 dark:text-emerald-100 dark:hover:bg-[#09291E]"
             >
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-400 shrink-0">
-                <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-400">
+                <HelpCircle className="h-3.5 w-3.5" />
               </span>
               <span>Request Event Info</span>
             </button>
@@ -2422,8 +2322,8 @@ export function UserInboxPage({
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-emerald-950 hover:bg-emerald-50/70 dark:text-emerald-100 dark:hover:bg-[#09291E]"
             >
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-teal-50 text-teal-700 dark:bg-teal-950/80 dark:text-teal-400 shrink-0">
-                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-teal-50 text-teal-700 dark:bg-teal-950/80 dark:text-teal-400">
+                <MessageSquare className="h-3.5 w-3.5" />
               </span>
               <span>Contact Organizer</span>
             </button>
@@ -2438,14 +2338,16 @@ export function UserInboxPage({
               className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-emerald-950 hover:bg-emerald-50/70 dark:text-emerald-100 dark:hover:bg-[#09291E]"
             >
               <span className="flex items-center gap-2.5">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300 shrink-0">
-                  <History className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
+                  <History className="h-3.5 w-3.5" />
                 </span>
                 <span>My Support &amp; Replies</span>
               </span>
-              {messageThreads.length + incidentReports.length + infoRequests.length >
+              {messageThreads.length +
+                incidentReports.length +
+                infoRequests.length >
                 0 && (
-                <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200 tabular-nums">
+                <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800 tabular-nums dark:bg-emerald-900/70 dark:text-emerald-200">
                   {messageThreads.length +
                     incidentReports.length +
                     infoRequests.length}
@@ -2460,17 +2362,18 @@ export function UserInboxPage({
           aria-expanded={quickMenuOpen}
           aria-haspopup="menu"
           onClick={() => setQuickMenuOpen((prev) => !prev)}
-          className="inline-flex items-center gap-2 rounded-full bg-[#064E3B] px-4 py-2.5 text-xs font-bold text-white shadow-lg transition-colors hover:bg-[#053D2E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500 whitespace-nowrap"
+          className="inline-flex items-center gap-2 whitespace-nowrap rounded-full bg-[#064E3B] px-4 py-2.5 text-xs font-bold text-white shadow-lg transition-colors hover:bg-[#053D2E] dark:bg-emerald-600 dark:hover:bg-emerald-500"
         >
           {quickMenuOpen ? (
-            <X className="h-4 w-4 text-emerald-300 dark:text-emerald-100" aria-hidden="true" />
+            <X className="h-4 w-4 text-emerald-200" />
           ) : (
-            <Plus className="h-4 w-4 text-emerald-300 dark:text-emerald-100" aria-hidden="true" />
+            <Plus className="h-4 w-4 text-emerald-200" />
           )}
           <span>Quick Actions</span>
         </button>
       </div>
 
+      {/* Incident Report Modal */}
       <Modal
         open={activeQuickModal === 'incident'}
         onClose={() => !quickSubmitting && setActiveQuickModal(null)}
@@ -2482,7 +2385,7 @@ export function UserInboxPage({
               type="button"
               disabled={quickSubmitting}
               onClick={() => setActiveQuickModal(null)}
-              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100 dark:hover:bg-[#09291E]"
+              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
             >
               Cancel
             </button>
@@ -2508,7 +2411,7 @@ export function UserInboxPage({
                   setActiveQuickModal(null);
                   setIncidentDetails('');
                   flashFeedback(
-                    `Incident report submitted for ${incidentRoom} (${incidentType}). Organizers have been notified.`
+                    `Incident report submitted for ${incidentRoom} (${incidentType}).`
                   );
                 } finally {
                   setQuickSubmitting(false);
@@ -2530,17 +2433,13 @@ export function UserInboxPage({
           )}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="incident-type"
-                className="block font-semibold text-emerald-950 dark:text-emerald-100"
-              >
+              <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
                 Incident Category
               </label>
               <select
-                id="incident-type"
                 value={incidentType}
                 onChange={(e) => setIncidentType(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400"
+                className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
               >
                 <option>Lab / Hardware Issue</option>
                 <option>Power / Network Outage</option>
@@ -2549,19 +2448,15 @@ export function UserInboxPage({
               </select>
             </div>
             <div>
-              <label
-                htmlFor="incident-severity"
-                className="block font-semibold text-emerald-950 dark:text-emerald-100"
-              >
+              <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
                 Severity
               </label>
               <select
-                id="incident-severity"
                 value={incidentSeverity}
                 onChange={(e) =>
                   setIncidentSeverity(e.target.value as IncidentSeverity)
                 }
-                className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400"
+                className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
               >
                 <option value="Low">Low</option>
                 <option value="Medium">Medium</option>
@@ -2571,17 +2466,13 @@ export function UserInboxPage({
             </div>
           </div>
           <div>
-            <label
-              htmlFor="incident-room"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Location
             </label>
             <select
-              id="incident-room"
               value={incidentRoom}
               onChange={(e) => setIncidentRoom(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             >
               {roomOptions.map((r) => (
                 <option key={r} value={r}>
@@ -2591,24 +2482,21 @@ export function UserInboxPage({
             </select>
           </div>
           <div>
-            <label
-              htmlFor="incident-details"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Description
             </label>
             <textarea
-              id="incident-details"
               rows={3}
               value={incidentDetails}
               onChange={(e) => setIncidentDetails(e.target.value)}
               placeholder="Describe the terminal, team, or issue..."
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 placeholder:text-emerald-900/40 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-400/45 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             />
           </div>
         </div>
       </Modal>
 
+      {/* Request Event Info Modal */}
       <Modal
         open={activeQuickModal === 'info'}
         onClose={() => !quickSubmitting && setActiveQuickModal(null)}
@@ -2620,7 +2508,7 @@ export function UserInboxPage({
               type="button"
               disabled={quickSubmitting}
               onClick={() => setActiveQuickModal(null)}
-              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100 dark:hover:bg-[#09291E]"
+              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
             >
               Cancel
             </button>
@@ -2643,16 +2531,14 @@ export function UserInboxPage({
                   }
                   setActiveQuickModal(null);
                   setInfoQuestion('');
-                  flashFeedback(
-                    `Event information request sent to Organizers (${infoTopic}).`
-                  );
+                  flashFeedback(`Event info request sent (${infoTopic}).`);
                 } finally {
                   setQuickSubmitting(false);
                 }
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-45 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-45"
             >
-              <Send className="h-3.5 w-3.5 text-emerald-200" />
+              <Send className="h-3.5 w-3.5" />
               {quickSubmitting ? 'Sending…' : 'Send Request'}
             </button>
           </>
@@ -2665,17 +2551,13 @@ export function UserInboxPage({
             </div>
           )}
           <div>
-            <label
-              htmlFor="info-topic"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Topic
             </label>
             <select
-              id="info-topic"
               value={infoTopic}
               onChange={(e) => setInfoTopic(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             >
               <option>Competition Rules &amp; Timing</option>
               <option>Room / Floor Directions</option>
@@ -2684,24 +2566,21 @@ export function UserInboxPage({
             </select>
           </div>
           <div>
-            <label
-              htmlFor="info-question"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Question
             </label>
             <textarea
-              id="info-question"
               rows={3}
               value={infoQuestion}
               onChange={(e) => setInfoQuestion(e.target.value)}
               placeholder="What would you like clarified?"
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 placeholder:text-emerald-900/40 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-400/45 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             />
           </div>
         </div>
       </Modal>
 
+      {/* Contact Organizer Modal */}
       <Modal
         open={activeQuickModal === 'organizer'}
         onClose={() => !quickSubmitting && setActiveQuickModal(null)}
@@ -2713,7 +2592,7 @@ export function UserInboxPage({
               type="button"
               disabled={quickSubmitting}
               onClick={() => setActiveQuickModal(null)}
-              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100 dark:hover:bg-[#09291E]"
+              className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
             >
               Close
             </button>
@@ -2740,22 +2619,17 @@ export function UserInboxPage({
                       return;
                     }
                   }
-                  const chosen = organizerContacts.find(
-                    (c) => c.id === selectedOrganizerId
-                  );
                   setActiveQuickModal(null);
                   setOrganizerSubject('');
                   setOrganizerMessage('');
-                  flashFeedback(
-                    `Message delivered to ${chosen ? chosen.fullName : 'Executive Organizing Committee'}.`
-                  );
+                  flashFeedback('Message delivered to Organizing Committee.');
                 } finally {
                   setQuickSubmitting(false);
                 }
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-45 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-600 disabled:opacity-45"
             >
-              <Send className="h-3.5 w-3.5 text-emerald-200" />
+              <Send className="h-3.5 w-3.5" />
               {quickSubmitting ? 'Sending…' : 'Send Message'}
             </button>
           </>
@@ -2768,17 +2642,13 @@ export function UserInboxPage({
             </div>
           )}
           <div>
-            <label
-              htmlFor="org-recipient"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Recipient Organizer
             </label>
             <select
-              id="org-recipient"
               value={selectedOrganizerId}
               onChange={(e) => setSelectedOrganizerId(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             >
               <option value="">
                 Executive Organizing Committee (All Active Organizers)
@@ -2794,84 +2664,34 @@ export function UserInboxPage({
               })}
             </select>
           </div>
-
-          {selectedOrganizerId ? (
-            (() => {
-              const chosen = organizerContacts.find(
-                (c) => c.id === selectedOrganizerId
-              );
-              if (!chosen) return null;
-              const liveStatus =
-                presenceByUserId[chosen.id]?.status ?? chosen.presenceStatus;
-              return (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 dark:border-emerald-800/70 dark:bg-[#041811]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-emerald-950 dark:text-emerald-50">
-                      {chosen.fullName} ({chosen.role})
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          liveStatus === 'Online'
-                            ? 'bg-emerald-500'
-                            : liveStatus === 'Away'
-                              ? 'bg-amber-400'
-                              : 'bg-slate-400'
-                        }`}
-                      />
-                      {liveStatus}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 text-emerald-900/70 dark:text-emerald-200/80">
-                    {chosen.email}
-                    {chosen.phone ? ` · ${chosen.phone}` : ''}
-                  </div>
-                </div>
-              );
-            })()
-          ) : (
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 text-emerald-900/80 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-200/80">
-              {organizerContacts.length > 0
-                ? `${organizerContacts.length} active organizer${organizerContacts.length === 1 ? '' : 's'} will receive an instant in-app alert.`
-                : 'Your message routes directly to all active Organizers and Super Admins.'}
-            </div>
-          )}
-
           <div>
-            <label
-              htmlFor="org-subject"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Subject
             </label>
             <input
-              id="org-subject"
               type="text"
               value={organizerSubject}
               onChange={(e) => setOrganizerSubject(e.target.value)}
               placeholder="e.g., Team substitution or schedule inquiry"
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 placeholder:text-emerald-900/40 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-400/45 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             />
           </div>
           <div>
-            <label
-              htmlFor="org-message"
-              className="block font-semibold text-emerald-950 dark:text-emerald-100"
-            >
+            <label className="block font-semibold text-emerald-950 dark:text-emerald-100">
               Message
             </label>
             <textarea
-              id="org-message"
               rows={3}
               value={organizerMessage}
               onChange={(e) => setOrganizerMessage(e.target.value)}
               placeholder={`Sending as ${activeUser.fullName} (${activeRole})...`}
-              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 placeholder:text-emerald-900/40 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:placeholder:text-emerald-400/45 dark:focus:border-emerald-400"
+              className="mt-1 w-full rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-sm text-emerald-950 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
             />
           </div>
         </div>
       </Modal>
 
+      {/* Support & Replies History Modal */}
       <Modal
         open={activeQuickModal === 'support-history'}
         onClose={() => setActiveQuickModal(null)}
@@ -2881,7 +2701,7 @@ export function UserInboxPage({
           <button
             type="button"
             onClick={() => setActiveQuickModal(null)}
-            className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
+            className="rounded-lg border border-emerald-200 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
           >
             Close
           </button>
@@ -2927,31 +2747,21 @@ export function UserInboxPage({
             {supportTab === 'messages' &&
               (messageThreads.length === 0 ? (
                 <p className="py-8 text-center text-emerald-900/60 dark:text-emerald-300/65">
-                  No messages sent yet. Use Quick Actions → Contact Organizer to start a thread.
+                  No messages sent yet.
                 </p>
               ) : (
                 messageThreads.map((thread) => (
                   <div
                     key={thread.id}
-                    className="rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 space-y-2 dark:border-emerald-800/60 dark:bg-[#041811]"
+                    className="space-y-2 rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 dark:border-emerald-800/60 dark:bg-[#041811]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-emerald-950 dark:text-emerald-50">
                         {thread.subject}
                       </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                          thread.status === 'Replied'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200'
-                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
-                        }`}
-                      >
+                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200">
                         {thread.status}
                       </span>
-                    </div>
-                    <div className="text-[11px] text-emerald-900/65 dark:text-emerald-300/65">
-                      To: {thread.recipientOrganizerName} ·{' '}
-                      {formatDhakaDateTime(thread.createdAt)}
                     </div>
                     <p className="text-emerald-950 dark:text-emerald-100">
                       {thread.body}
@@ -2959,21 +2769,15 @@ export function UserInboxPage({
                     {thread.replies.map((r) => (
                       <div
                         key={r.id}
-                        className={`rounded-lg border p-2 ${
-                          r.isStaffReply
-                            ? 'ml-4 border-emerald-300 bg-white dark:border-emerald-700 dark:bg-emerald-950/40'
-                            : 'border-emerald-200 bg-white/80 dark:border-emerald-800 dark:bg-[#061D15]'
-                        }`}
+                        className="ml-4 rounded-lg border border-emerald-300 bg-white p-2 dark:border-emerald-700 dark:bg-emerald-950/40"
                       >
                         <div className="flex items-center justify-between text-[10px] text-emerald-900/60 dark:text-emerald-300/65">
-                          <span className="font-bold text-emerald-950 dark:text-emerald-100">
+                          <span className="font-bold">
                             {r.authorName} ({r.authorRole})
                           </span>
                           <span>{formatDhakaDateTime(r.createdAt)}</span>
                         </div>
-                        <p className="mt-1 text-emerald-950 dark:text-emerald-50">
-                          {r.body}
-                        </p>
+                        <p className="mt-1">{r.body}</p>
                       </div>
                     ))}
                     {onReplyOrganizerMessage && (
@@ -2988,7 +2792,7 @@ export function UserInboxPage({
                             }))
                           }
                           placeholder="Write a follow-up reply..."
-                          className="h-8 flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 text-xs text-emerald-950 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-50"
+                          className="h-8 flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 text-xs dark:border-emerald-800 dark:bg-[#061D15]"
                         />
                         <button
                           type="button"
@@ -3019,7 +2823,7 @@ export function UserInboxPage({
                               setQuickSubmitting(false);
                             }
                           }}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-700 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-600 disabled:opacity-50"
+                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-700 px-2.5 text-[11px] font-bold text-white"
                         >
                           <Send className="h-3 w-3" />
                           Reply
@@ -3039,7 +2843,7 @@ export function UserInboxPage({
                 incidentReports.map((inc) => (
                   <div
                     key={inc.id}
-                    className="rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 space-y-1.5 dark:border-emerald-800/60 dark:bg-[#041811]"
+                    className="space-y-1.5 rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 dark:border-emerald-800/60 dark:bg-[#041811]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-bold text-emerald-800 dark:text-emerald-300">
@@ -3049,17 +2853,7 @@ export function UserInboxPage({
                         {inc.status}
                       </span>
                     </div>
-                    <div className="text-[11px] text-emerald-900/65 dark:text-emerald-300/65">
-                      {inc.location} · Severity: {inc.severity}
-                    </div>
-                    <p className="text-emerald-950 dark:text-emerald-100">
-                      {inc.description}
-                    </p>
-                    {inc.resolutionNotes && (
-                      <div className="rounded-lg border border-emerald-200 bg-white p-2 text-[11px] dark:border-emerald-800 dark:bg-[#061D15]">
-                        <strong>Resolution:</strong> {inc.resolutionNotes}
-                      </div>
-                    )}
+                    <p>{inc.description}</p>
                   </div>
                 ))
               ))}
@@ -3073,7 +2867,7 @@ export function UserInboxPage({
                 infoRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 space-y-1.5 dark:border-emerald-800/60 dark:bg-[#041811]"
+                    className="space-y-1.5 rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 dark:border-emerald-800/60 dark:bg-[#041811]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-bold text-emerald-800 dark:text-emerald-300">
@@ -3083,14 +2877,7 @@ export function UserInboxPage({
                         {req.status}
                       </span>
                     </div>
-                    <p className="text-emerald-950 dark:text-emerald-100">
-                      {req.question}
-                    </p>
-                    {req.responseText && (
-                      <div className="rounded-lg border border-emerald-200 bg-white p-2 text-[11px] dark:border-emerald-800 dark:bg-[#061D15]">
-                        <strong>Organizer Answer:</strong> {req.responseText}
-                      </div>
-                    )}
+                    <p>{req.question}</p>
                   </div>
                 ))
               ))}

@@ -62,13 +62,18 @@ import type {
   ProfileAuditEvent,
   ProfileNotificationPreferences,
   ProfileState,
+  RecycleBinRetentionPolicy,
   RegistrationInput,
   RegistrationRequest,
   RegistrableRole,
+  RetentionDaysOption,
+  RetentionLogEntry,
+  RetentionScope,
   RetryHistoryEntry,
   RoleChangeLog,
   RoomRecord,
   SettingsSection,
+  StaffNotificationAlert,
   SystemUser,
   UserDeletionAuditLog,
   UserProfile,
@@ -144,6 +149,8 @@ import {
   fetchCloudNotificationPreferences,
   fetchCloudProfile,
   fetchCloudProfiles,
+  fetchCloudRetentionLogs,
+  fetchCloudRetentionPolicies,
   fetchCloudRetryHistory,
   fetchCloudRoleChangeLogs,
   fetchCloudRolePermissions,
@@ -152,6 +159,7 @@ import {
   fetchEventInfoRequests,
   fetchIncidentReports,
   fetchOrganizerMessages,
+  fetchStaffNotificationAlerts,
   invokeAdminPermanentDeleteUser,
   isSupabaseConfigured,
   mapCloudProfile,
@@ -159,6 +167,7 @@ import {
   rpcEndMyActiveSession,
   rpcLogAnnouncementAudit,
   rpcLogUserActivity,
+  rpcMarkAllMyNotificationsRead,
   rpcMarkOrganizerThreadRead,
   rpcPermanentDeleteAnnouncement,
   rpcRecommendRegistration,
@@ -167,6 +176,7 @@ import {
   rpcRestoreAnnouncement,
   rpcRetryFailedDeliveries,
   rpcReviewUserRegistration,
+  rpcRunRecycleBinRetentionCleanup,
   rpcSoftDeleteAnnouncement,
   rpcStaffArchiveUser,
   rpcStaffBulkVerifyUsers,
@@ -184,7 +194,9 @@ import {
   rpcSuperAdminRestoreUser,
   rpcSuperAdminSetOrganizerPermission,
   rpcSuperAdminToggleRoomActive,
+  rpcSuperAdminUpdateRetentionPolicy,
   rpcSuperAdminUpsertRoom,
+  rpcUpdateMyNotificationState,
   saveCloudAnnouncements,
   saveCloudNotificationAction,
   saveCloudNotificationPreferences,
@@ -192,6 +204,37 @@ import {
   supabase,
   type CloudProfile,
 } from './lib/supabase';
+
+const DEFAULT_RETENTION_POLICIES: RecycleBinRetentionPolicy[] = [
+  {
+    scope: 'notifications',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'announcements',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'users',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'requests',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+];
 
 const DEMO_PASSWORD = 'demo1234';
 const ORGANIZER_PROFILE_STORAGE_KEY = 'baust_organizer_profile';
@@ -684,6 +727,14 @@ export default function App() {
   const [enterpriseToasts, setEnterpriseToasts] = useState<
     EnterpriseNotificationToast[]
   >([]);
+  const [staffNotificationAlerts, setStaffNotificationAlerts] = useState<
+    StaffNotificationAlert[]
+  >([]);
+  const [retentionPolicies, setRetentionPolicies] = useState<
+    RecycleBinRetentionPolicy[]
+  >(DEFAULT_RETENTION_POLICIES);
+  const [retentionLogs, setRetentionLogs] = useState<RetentionLogEntry[]>([]);
+  const autoRetentionRanForRef = useRef<string | null>(null);
   const notificationBaselineReadyForRef = useRef<string | null>(null);
   const seenNotificationKeysRef = useRef<Set<string>>(new Set());
   const previousApprovalStatusRef = useRef<ApprovalStatus | null>(null);
@@ -700,12 +751,16 @@ export default function App() {
     requestsList: RegistrationRequest[];
     incidentsList: IncidentReport[];
     infoReqList: EventInfoRequest[];
+    staffAlertsList?: StaffNotificationAlert[];
   }) => {
     const seen = new Set<string>();
     for (const a of params.announcementsList) {
       if (!a.trashedAt && a.status === 'Delivered') {
         seen.add(`ann:${a.id}:${a.publishedAt || a.createdAt}`);
       }
+    }
+    for (const alert of params.staffAlertsList ?? []) {
+      seen.add(`alert:${alert.id}`);
     }
     for (const thread of params.messagesList) {
       seen.add(`msg:${thread.id}`);
@@ -752,6 +807,9 @@ export default function App() {
     previousApprovalStatusRef.current = null;
     setEnterpriseToasts([]);
     setEnterpriseNotificationPrefs(DEFAULT_ENTERPRISE_NOTIFICATION_PREFS);
+    setStaffNotificationAlerts([]);
+    setRetentionLogs([]);
+    autoRetentionRanForRef.current = null;
     setCloudUserId(null);
     setCloudAnnouncementsReadyFor(null);
     setRegisteredUser(null);
@@ -941,6 +999,9 @@ export default function App() {
         remoteDeliveryLogs,
         remoteRetryHistory,
         remoteSoundPrefs,
+        remoteStaffAlerts,
+        remoteRetentionPolicies,
+        remoteRetentionLogs,
       ] = await Promise.all([
         fetchCloudAnnouncements(),
         fetchCloudRooms().catch(() => INITIAL_ROOMS_FALLBACK),
@@ -955,6 +1016,14 @@ export default function App() {
             currentProfile.notificationPreferences
           )
         ),
+        fetchStaffNotificationAlerts(
+          verifiedId,
+          currentProfile.role === 'Super Admin'
+        ).catch(() => []),
+        fetchCloudRetentionPolicies().catch(() => DEFAULT_RETENTION_POLICIES),
+        currentProfile.role === 'Super Admin'
+          ? fetchCloudRetentionLogs().catch(() => [])
+          : Promise.resolve([]),
       ]);
       if (!isLatestRequest()) return null;
       skipNextAnnouncementSyncRef.current = true;
@@ -964,6 +1033,9 @@ export default function App() {
       setRetryHistory(remoteRetryHistory);
       setEnterpriseNotificationPrefs(remoteSoundPrefs);
       saveLocalSoundPreferences(verifiedId, remoteSoundPrefs);
+      setStaffNotificationAlerts(remoteStaffAlerts);
+      setRetentionPolicies(remoteRetentionPolicies);
+      setRetentionLogs(remoteRetentionLogs);
       setActivityFeed([]);
       if (remoteAnnouncements.length > 0) {
         setSelectedAnnouncementId(remoteAnnouncements[0].id);
@@ -1010,11 +1082,33 @@ export default function App() {
         requestsList: cloudProfilesToRegistrationRequests(profileRows),
         incidentsList,
         infoReqList,
+        staffAlertsList: remoteStaffAlerts,
       });
 
       setCloudUserId(verifiedId);
       setShowLoginPage(false);
       showToast(`Signed in as ${currentProfile.fullName} (${currentProfile.role}).`);
+
+      if (
+        currentProfile.role === 'Super Admin' &&
+        autoRetentionRanForRef.current !== verifiedId
+      ) {
+        autoRetentionRanForRef.current = verifiedId;
+        void rpcRunRecycleBinRetentionCleanup('auto_sync')
+          .then((result) => {
+            if (result && result.totalPurged > 0) {
+              void handleRefreshCloudProfiles();
+              void loadCloudAnnouncementsState();
+              void fetchCloudRetentionLogs()
+                .then(setRetentionLogs)
+                .catch(() => {});
+              showToast(
+                `Retention cleanup removed ${result.totalPurged} expired item(s) from Recycle Bin.`
+              );
+            }
+          })
+          .catch(() => {});
+      }
       return null;
     } catch (error) {
       if (!isLatestRequest()) return null;
@@ -1594,6 +1688,197 @@ export default function App() {
     } catch (error) {
       console.warn('Could not refresh notification sound preferences:', error);
     }
+  };
+
+  const loadCloudStaffAlertsState = async (): Promise<void> => {
+    if (!isSupabaseConfigured || !supabase || !cloudUserId) return;
+    try {
+      const alerts = await fetchStaffNotificationAlerts(
+        cloudUserId,
+        activeRole === 'Super Admin'
+      );
+      setStaffNotificationAlerts(alerts);
+    } catch (error) {
+      console.warn('Could not refresh cloud notification alerts:', error);
+    }
+  };
+
+  const loadCloudRetentionState = async (): Promise<void> => {
+    if (!isSupabaseConfigured || !supabase || !cloudUserId) return;
+    try {
+      const [policies, logs] = await Promise.all([
+        fetchCloudRetentionPolicies().catch(() => DEFAULT_RETENTION_POLICIES),
+        activeRole === 'Super Admin'
+          ? fetchCloudRetentionLogs().catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      setRetentionPolicies(policies);
+      if (activeRole === 'Super Admin') {
+        setRetentionLogs(logs);
+      }
+    } catch (error) {
+      console.warn('Could not refresh retention state:', error);
+    }
+  };
+
+  const handleUpdateRetentionPolicy = async (
+    scope: RetentionScope,
+    days: RetentionDaysOption
+  ): Promise<string | null> => {
+    if (activeRole !== 'Super Admin') {
+      return 'Only a Super Admin can modify Recycle Bin retention policies.';
+    }
+    const actor = getProfileActor();
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const updated = await rpcSuperAdminUpdateRetentionPolicy(scope, days);
+        setRetentionPolicies((prev) =>
+          prev.map((p) => (p.scope === scope ? updated : p))
+        );
+        void loadCloudRetentionState();
+        broadcastWorkspaceSync('retention');
+        showToast(
+          `Retention for ${scope} updated to ${days === null ? 'Never delete' : `${days} days`}.`
+        );
+        return null;
+      } catch (error) {
+        return `Could not update retention policy: ${getSupabaseFailureMessage(error)}`;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    setRetentionPolicies((prev) =>
+      prev.map((p) =>
+        p.scope === scope
+          ? {
+              ...p,
+              retentionDays: days,
+              updatedBy: actor.actorId,
+              updatedByName: actor.actorName,
+              updatedAt: nowIso,
+            }
+          : p
+      )
+    );
+    setRetentionLogs((prev) => [
+      {
+        id: `ret-log-${Date.now()}`,
+        logType: 'policy_updated',
+        scope,
+        targetId: scope,
+        targetLabel: scope,
+        itemsPurged: 0,
+        retentionDays: days,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        details: `Retention updated to ${days === null ? 'Never delete' : `${days} days`}`,
+        createdAt: nowIso,
+      },
+      ...prev,
+    ]);
+    showToast(
+      `Retention for ${scope} updated to ${days === null ? 'Never delete' : `${days} days`}.`
+    );
+    return null;
+  };
+
+  const handleRunRetentionCleanup = async (): Promise<string | null> => {
+    if (activeRole !== 'Super Admin') {
+      return 'Only a Super Admin can run Recycle Bin retention cleanup.';
+    }
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const result = await rpcRunRecycleBinRetentionCleanup('manual');
+        await Promise.all([
+          handleRefreshCloudProfiles(),
+          loadCloudAnnouncementsState(),
+          loadCloudStaffAlertsState(),
+          loadCloudRetentionState(),
+        ]);
+        broadcastWorkspaceSync('retention');
+        broadcastWorkspaceSync('profiles');
+        broadcastWorkspaceSync('announcements');
+        broadcastWorkspaceSync('notifications');
+        const purged = result?.totalPurged ?? 0;
+        showToast(
+          purged > 0
+            ? `Retention cleanup purged ${purged} expired item(s).`
+            : 'Retention cleanup completed. No expired Recycle Bin items found.'
+        );
+        return null;
+      } catch (error) {
+        return `Retention cleanup failed: ${getSupabaseFailureMessage(error)}`;
+      }
+    }
+    showToast('Retention cleanup checked locally (no expired demo items).');
+    return null;
+  };
+
+  const handleUpdateStaffNotificationState = async (
+    notificationId: string,
+    patch: { isRead?: boolean; isArchived?: boolean; isDeleted?: boolean }
+  ): Promise<void> => {
+    const nowIso = new Date().toISOString();
+    setStaffNotificationAlerts((prev) =>
+      prev.map((item) => {
+        if (item.id !== notificationId) return item;
+        return {
+          ...item,
+          ...(typeof patch.isRead === 'boolean'
+            ? { isRead: patch.isRead, readAt: patch.isRead ? nowIso : null }
+            : {}),
+          ...(typeof patch.isArchived === 'boolean'
+            ? {
+                isArchived: patch.isArchived,
+                archivedAt: patch.isArchived ? nowIso : null,
+              }
+            : {}),
+          ...(typeof patch.isDeleted === 'boolean'
+            ? {
+                isDeleted: patch.isDeleted,
+                deletedAt: patch.isDeleted ? nowIso : null,
+                ...(patch.isDeleted ? { isArchived: false, archivedAt: null } : {}),
+              }
+            : {}),
+        };
+      })
+    );
+    if (isSupabaseConfigured && supabase) {
+      try {
+        await rpcUpdateMyNotificationState(notificationId, patch);
+        broadcastWorkspaceSync('notifications');
+        if (typeof patch.isDeleted === 'boolean') {
+          broadcastWorkspaceSync('retention');
+        }
+      } catch (error) {
+        showToast(
+          `Could not update notification state: ${getSupabaseFailureMessage(error)}`
+        );
+        void loadCloudStaffAlertsState();
+      }
+    }
+  };
+
+  const handleRestorePersonalNotification = async (
+    notificationId: string
+  ): Promise<void> => {
+    const isCloudAlert = staffNotificationAlerts.some(
+      (n) => n.id === notificationId
+    );
+    if (isCloudAlert) {
+      await handleUpdateStaffNotificationState(notificationId, {
+        isDeleted: false,
+        isArchived: false,
+      });
+      showToast('Notification restored from Recycle Bin.');
+      return;
+    }
+    handleUpdateNotificationAction(
+      getCurrentProfileUserId(),
+      notificationId,
+      { deleted: false, deletedAt: null, archived: false },
+      'restored'
+    );
+    showToast('Notification restored from Recycle Bin.');
   };
 
   const handleUpdateEnterpriseNotificationPrefs = (
@@ -4102,9 +4387,13 @@ export default function App() {
     onNotificationsChanged: () => {
       void loadCloudAnnouncementsState();
       void loadCloudOperationsState();
+      void loadCloudStaffAlertsState();
     },
     onNotificationPrefsChanged: () => {
       void loadCloudNotificationPrefsState();
+    },
+    onRetentionChanged: () => {
+      void loadCloudRetentionState();
     },
     onRolePromoted: (targetUserId) => {
       void handleRefreshCloudProfiles();
@@ -4113,6 +4402,7 @@ export default function App() {
         void loadCloudDeliveriesState();
         void loadCloudRoomsState();
         void loadCloudOperationsState();
+        void loadCloudStaffAlertsState();
       }
     },
   });
@@ -4398,6 +4688,46 @@ export default function App() {
       }
     }
 
+    // 6. Newly arrived cloud direct notifications (`public.notifications`)
+    for (const alert of staffNotificationAlerts) {
+      if (alert.isDeleted || alert.isArchived || alert.isRead) continue;
+      if (activeRole !== 'Super Admin' && alert.userId !== activeProfileUserId) {
+        continue;
+      }
+      const alertKey = `alert:${alert.id}`;
+      if (seen.has(alertKey)) continue;
+      const catLower = `${alert.category ?? ''} ${alert.title}`.toLowerCase();
+      const eventType: NotificationSoundEventType =
+        alert.priority === 'Emergency' || alert.priority === 'High'
+          ? 'high_priority'
+          : catLower.includes('approv')
+            ? 'approval_granted'
+            : catLower.includes('message')
+              ? 'new_message'
+              : catLower.includes('security') || catLower.includes('system')
+                ? 'system_alert'
+                : 'general';
+      incoming.push({
+        key: alertKey,
+        toast: {
+          id: `toast-${alertKey}`,
+          eventType,
+          title: alert.title,
+          message: alert.body.slice(0, 140),
+          priority:
+            alert.priority === 'Emergency'
+              ? 'Emergency'
+              : alert.priority === 'High'
+                ? 'High'
+                : 'Normal',
+          receivedAt: alert.createdAt,
+          actionLabel: 'Open Center',
+          actionRoute: 'inbox',
+          targetId: `cloud-alert:${alert.id}`,
+        },
+      });
+    }
+
     if (incoming.length === 0) return;
 
     for (const item of incoming) {
@@ -4439,6 +4769,7 @@ export default function App() {
     organizerMessages,
     registrationRequests,
     showLoginPage,
+    staffNotificationAlerts,
   ]);
 
   const presenceUser = useMemo(
@@ -5747,6 +6078,16 @@ export default function App() {
     action: NotificationActionName,
     detail?: string
   ) => {
+    const nowIso = new Date().toISOString();
+    const normalizedPatch: Partial<PersonalNotificationState> = {
+      ...patch,
+      ...(typeof patch.deleted === 'boolean' && patch.deletedAt === undefined
+        ? { deletedAt: patch.deleted ? nowIso : null }
+        : {}),
+      ...(typeof patch.archived === 'boolean' && patch.archivedAt === undefined
+        ? { archivedAt: patch.archived ? nowIso : null }
+        : {}),
+    };
     const currentStore = notificationActionStoreRef.current;
     const previous =
       currentStore.byUserId[userId]?.[notificationId] ??
@@ -5756,7 +6097,7 @@ export default function App() {
       userId,
       notificationId,
       action,
-      occurredAt: new Date().toISOString(),
+      occurredAt: nowIso,
       detail,
     };
     const nextState: NotificationActionStore = {
@@ -5765,7 +6106,7 @@ export default function App() {
         ...currentStore.byUserId,
         [userId]: {
           ...currentStore.byUserId[userId],
-          [notificationId]: { ...previous, ...patch },
+          [notificationId]: { ...previous, ...normalizedPatch },
         },
       },
       events: [event, ...currentStore.events].slice(0, 5000),
@@ -5791,6 +6132,16 @@ export default function App() {
     role: WorkspaceRole = inboxRole
   ) => {
     if (notificationIds.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const normalizedPatch: Partial<PersonalNotificationState> = {
+      ...patch,
+      ...(typeof patch.deleted === 'boolean' && patch.deletedAt === undefined
+        ? { deletedAt: patch.deleted ? nowIso : null }
+        : {}),
+      ...(typeof patch.archived === 'boolean' && patch.archivedAt === undefined
+        ? { archivedAt: patch.archived ? nowIso : null }
+        : {}),
+    };
     const currentStore = notificationActionStoreRef.current;
     const userNotifications = {
       ...currentStore.byUserId[userId],
@@ -5801,13 +6152,13 @@ export default function App() {
       const previous =
         userNotifications[notificationId] ??
         createDefaultPersonalNotificationState();
-      userNotifications[notificationId] = { ...previous, ...patch };
+      userNotifications[notificationId] = { ...previous, ...normalizedPatch };
       events.unshift({
         id: `notification-action-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         userId,
         notificationId,
         action,
-        occurredAt: new Date().toISOString(),
+        occurredAt: nowIso,
       });
     }
 
@@ -5952,6 +6303,16 @@ export default function App() {
       nextState
     );
     setAnnouncements(nextAnnouncements);
+    setStaffNotificationAlerts((prev) =>
+      prev.map((item) =>
+        item.userId === userId && !item.isDeleted && !item.isArchived
+          ? { ...item, isRead: true, readAt: now }
+          : item
+      )
+    );
+    if (isSupabaseConfigured && supabase) {
+      void rpcMarkAllMyNotificationsRead().catch(() => {});
+    }
     showToast(`Marked all notices read for ${role}.`);
   };
 
@@ -6319,6 +6680,24 @@ export default function App() {
                         (request) => request.requesterId === inboxUser.id
                       )}
                       presenceByUserId={livePresenceMap}
+                      staffNotifications={staffNotificationAlerts}
+                      notificationRetentionDays={
+                        retentionPolicies.find(
+                          (p) => p.scope === 'notifications'
+                        )?.retentionDays ?? 30
+                      }
+                      roleChangeLogs={profileState.roleChangeLogs ?? []}
+                      approvalLogs={profileState.approvalLogs ?? []}
+                      activityLogs={profileState.activityLogs ?? []}
+                      enterpriseNotificationPrefs={enterpriseNotificationPrefs}
+                      onUpdateEnterpriseNotificationPrefs={
+                        handleUpdateEnterpriseNotificationPrefs
+                      }
+                      onTestNotificationToast={handleTestNotificationToast}
+                      onUpdateStaffNotificationState={
+                        handleUpdateStaffNotificationState
+                      }
+                      onNotify={showToast}
                       onSendOrganizerMessage={handleSendOrganizerMessage}
                       onReplyOrganizerMessage={handleReplyOrganizerMessage}
                       onSubmitIncident={handleSubmitIncidentReport}
@@ -6515,6 +6894,7 @@ export default function App() {
                       approvalLogs={profileState.approvalLogs ?? []}
                       verificationLogs={profileState.verificationLogs ?? []}
                       activityLogs={profileState.activityLogs ?? []}
+                      retentionLogs={retentionLogs}
                       profileEvents={profileState.events}
                       blockEvents={userBlockState.events}
                       onRefreshData={
@@ -6626,15 +7006,21 @@ export default function App() {
                       }
                       activeRole={activeRole}
                       announcements={scopedManagementAnnouncements}
+                      personalNotifications={staffNotificationAlerts}
                       requests={registrationRequests}
                       deletedProfiles={deletedProfiles}
                       archivedProfiles={archivedProfiles}
+                      retentionPolicies={retentionPolicies}
+                      retentionLogs={retentionLogs}
                       onInspectAnnouncement={handleInspectAnnouncement}
                       onRestoreAnnouncement={handleRestoreAnnouncement}
                       onPermanentDeleteAnnouncement={
                         handlePermanentDeleteAnnouncement
                       }
                       onEmptyAnnouncementTrash={handleEmptyAnnouncementTrash}
+                      onRestorePersonalNotification={
+                        handleRestorePersonalNotification
+                      }
                       onTrashRejectedUser={handleTrashRejectedUser}
                       onRestoreTrashedRejectedUser={handleRestoreTrashedUser}
                       onBulkTrashRejectedUsers={handleBulkTrashRejectedUsers}
@@ -6649,6 +7035,8 @@ export default function App() {
                       onMoveArchivedToDeleted={(userId, notes) =>
                         handleSoftDeleteUser(userId, notes, false)
                       }
+                      onUpdateRetentionPolicy={handleUpdateRetentionPolicy}
+                      onRunRetentionCleanup={handleRunRetentionCleanup}
                       onRefreshProfiles={
                         isSupabaseConfigured
                           ? handleRefreshCloudProfiles
@@ -6833,6 +7221,23 @@ export default function App() {
                     (request) => request.requesterId === inboxUser.id
                   )}
                   presenceByUserId={livePresenceMap}
+                  staffNotifications={staffNotificationAlerts}
+                  notificationRetentionDays={
+                    retentionPolicies.find((p) => p.scope === 'notifications')
+                      ?.retentionDays ?? 30
+                  }
+                  roleChangeLogs={profileState.roleChangeLogs ?? []}
+                  approvalLogs={profileState.approvalLogs ?? []}
+                  activityLogs={profileState.activityLogs ?? []}
+                  enterpriseNotificationPrefs={enterpriseNotificationPrefs}
+                  onUpdateEnterpriseNotificationPrefs={
+                    handleUpdateEnterpriseNotificationPrefs
+                  }
+                  onTestNotificationToast={handleTestNotificationToast}
+                  onUpdateStaffNotificationState={
+                    handleUpdateStaffNotificationState
+                  }
+                  onNotify={showToast}
                   onSendOrganizerMessage={handleSendOrganizerMessage}
                   onReplyOrganizerMessage={handleReplyOrganizerMessage}
                   onSubmitIncident={handleSubmitIncidentReport}

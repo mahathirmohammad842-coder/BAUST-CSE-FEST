@@ -18,8 +18,13 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { StatCard } from '../components/StatCard';
-import type { RegistrableRole, RegistrationRequest } from '../types';
+import type {
+  RegistrableRole,
+  RegistrationRequest,
+  RetentionDaysOption,
+} from '../types';
 import { downloadCsv } from '../utils/csvExport';
+import { computeRetentionCountdown } from '../utils/retentionUtils';
 
 type TrashViewTab = 'trashed' | 'rejected';
 
@@ -30,6 +35,7 @@ interface RejectedTrashPageProps {
   onBulkTrashRejectedUsers?: (userIds: string[]) => Promise<string | null>;
   onBulkRestoreTrashedUsers?: (userIds: string[]) => Promise<string | null>;
   onReapproveRejectedUser?: (userId: string) => Promise<void> | void;
+  retentionDays?: RetentionDaysOption;
   onRefreshProfiles?: () => Promise<string | null>;
   onNotify?: (message: string) => void;
 }
@@ -61,6 +67,7 @@ export function RejectedTrashPage({
   onBulkTrashRejectedUsers,
   onBulkRestoreTrashedUsers,
   onReapproveRejectedUser,
+  retentionDays = 30,
   onRefreshProfiles,
   onNotify,
 }: RejectedTrashPageProps) {
@@ -570,12 +577,19 @@ export function RejectedTrashPage({
                   <th className="px-4 py-3">
                     {activeTab === 'trashed' ? 'Trashed at' : 'Declined at'}
                   </th>
+                  {activeTab === 'trashed' && (
+                    <th className="px-4 py-3">Retention Policy</th>
+                  )}
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
                 {visibleRequests.map((request) => {
                   const rowBusy = workingId === request.id || bulkBusy;
+                  const countdown =
+                    activeTab === 'trashed'
+                      ? computeRetentionCountdown(request.trashedAt, retentionDays)
+                      : null;
                   return (
                     <tr
                       key={request.id}
@@ -610,6 +624,17 @@ export function RejectedTrashPage({
                             : request.reviewedAt ?? request.registeredAt
                         )}
                       </td>
+                      {activeTab === 'trashed' && countdown && (
+                        <td
+                          className={`px-4 py-3.5 text-[11px] font-medium tabular-nums ${
+                            countdown.isExpiringSoon
+                              ? 'text-red-700 dark:text-red-300'
+                              : 'text-emerald-900/70 dark:text-emerald-200/75'
+                          }`}
+                        >
+                          {countdown.label}
+                        </td>
+                      )}
                       <td className="px-4 py-3.5">
                         <div className="flex justify-end gap-1.5">
                           <button

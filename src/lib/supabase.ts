@@ -24,7 +24,12 @@ import type {
   ProfileNotificationPreferences,
   ProfilePersonalInfo,
   ProfileSocialLinks,
+  RecycleBinRetentionPolicy,
   RegistrableRole,
+  RetentionCleanupResult,
+  RetentionDaysOption,
+  RetentionLogEntry,
+  RetentionScope,
   RetryHistoryEntry,
   RoleChangeLog,
   RolePermissionEntry,
@@ -1473,15 +1478,19 @@ export async function rpcStaffRespondEventInfoRequest(
 }
 
 export async function fetchStaffNotificationAlerts(
-  userId: string
+  userId: string,
+  includeAllForSuperAdmin = false
 ): Promise<StaffNotificationAlert[]> {
   if (!supabase) return [];
-  const { data, error } = await supabase
+  let query = supabase
     .from('notifications')
     .select('*')
-    .eq('user_id', userId)
     .order('created_at', { ascending: false })
-    .limit(100);
+    .limit(250);
+  if (!includeAllForSuperAdmin) {
+    query = query.eq('user_id', userId);
+  }
+  const { data, error } = await query;
   if (error) {
     if (isMissingRelationError(error)) return [];
     throw error;
@@ -1494,8 +1503,14 @@ export async function fetchStaffNotificationAlerts(
     body: String(row.body ?? ''),
     channel: String(row.channel ?? 'In-App'),
     priority: String(row.priority ?? 'Normal'),
+    category: row.category ? String(row.category) : 'Announcement',
+    senderName: row.sender_name ? String(row.sender_name) : 'BAUST CSE Fest',
     isRead: Boolean(row.is_read),
     readAt: row.read_at ? String(row.read_at) : null,
+    isArchived: Boolean(row.is_archived),
+    archivedAt: row.archived_at ? String(row.archived_at) : null,
+    isDeleted: Boolean(row.is_deleted),
+    deletedAt: row.deleted_at ? String(row.deleted_at) : null,
     createdAt: String(row.created_at),
   }));
 }
@@ -1510,6 +1525,45 @@ export async function markStaffNotificationAlertRead(
     .eq('id', alertId);
   if (error && !isMissingRelationError(error)) {
     console.warn('Could not mark alert read:', error.message);
+  }
+}
+
+export async function rpcUpdateMyNotificationState(
+  notificationId: string,
+  patch: {
+    isRead?: boolean;
+    isArchived?: boolean;
+    isDeleted?: boolean;
+  }
+): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('update_my_notification_state', {
+    target_notification_id: notificationId,
+    p_is_read: patch.isRead ?? null,
+    p_is_archived: patch.isArchived ?? null,
+    p_is_deleted: patch.isDeleted ?? null,
+  });
+  if (error) {
+    if (isMissingRelationError(error)) {
+      const updates: Record<string, unknown> = {};
+      if (typeof patch.isRead === 'boolean') {
+        updates.is_read = patch.isRead;
+        updates.read_at = patch.isRead ? new Date().toISOString() : null;
+      }
+      if (Object.keys(updates).length > 0) {
+        await supabase.from('notifications').update(updates).eq('id', notificationId);
+      }
+      return;
+    }
+    throw error;
+  }
+}
+
+export async function rpcMarkAllMyNotificationsRead(): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('mark_all_my_notifications_read');
+  if (error && !isMissingRelationError(error)) {
+    throw error;
   }
 }
 
@@ -1862,5 +1916,172 @@ export async function saveCloudNotificationPreferences(
     throw error;
   }
 }
+
+// ============================================================================
+// RECYCLE BIN RETENTION POLICIES, AUDIT LOGS & AUTOMATED CLEANUP
+// ============================================================================
+
+const DEFAULT_RETENTION_POLICIES: RecycleBinRetentionPolicy[] = [
+  {
+    scope: 'notifications',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'announcements',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'users',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+  {
+    scope: 'requests',
+    retentionDays: 30,
+    updatedBy: null,
+    updatedByName: 'System Default',
+    updatedAt: new Date(0).toISOString(),
+  },
+];
+
+const VALID_RETENTION_DAYS = new Set([7, 15, 30, 60, 90]);
+const VALID_RETENTION_SCOPES: RetentionScope[] = [
+  'notifications',
+  'announcements',
+  'users',
+  'requests',
+];
+
+function normalizeRetentionDays(raw: unknown): RetentionDaysOption {
+  if (raw === null || raw === undefined || raw === 0) return null;
+  const num = Number(raw);
+  if (VALID_RETENTION_DAYS.has(num)) return num as RetentionDaysOption;
+  return 30;
+}
+
+export async function fetchCloudRetentionPolicies(): Promise<
+  RecycleBinRetentionPolicy[]
+> {
+  if (!supabase) return DEFAULT_RETENTION_POLICIES;
+  const { data, error } = await supabase
+    .from('recycle_bin_retention_policies')
+    .select('*')
+    .order('scope', { ascending: true });
+  if (error) {
+    if (isMissingRelationError(error)) return DEFAULT_RETENTION_POLICIES;
+    throw error;
+  }
+  const byScope = new Map<RetentionScope, RecycleBinRetentionPolicy>();
+  for (const row of data ?? []) {
+    const scope = String(row.scope) as RetentionScope;
+    if (!VALID_RETENTION_SCOPES.includes(scope)) continue;
+    byScope.set(scope, {
+      scope,
+      retentionDays: normalizeRetentionDays(row.retention_days),
+      updatedBy: row.updated_by ? String(row.updated_by) : null,
+      updatedByName: String(row.updated_by_name ?? 'System Default'),
+      updatedAt: String(row.updated_at ?? new Date().toISOString()),
+    });
+  }
+  return VALID_RETENTION_SCOPES.map(
+    (scope) =>
+      byScope.get(scope) ??
+      DEFAULT_RETENTION_POLICIES.find((p) => p.scope === scope)!
+  );
+}
+
+export async function rpcSuperAdminUpdateRetentionPolicy(
+  scope: RetentionScope,
+  retentionDays: RetentionDaysOption
+): Promise<RecycleBinRetentionPolicy> {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.rpc(
+    'super_admin_update_retention_policy',
+    {
+      p_scope: scope,
+      p_retention_days: retentionDays,
+    }
+  );
+  if (error) throw error;
+  const row = (data ?? {}) as Record<string, unknown>;
+  return {
+    scope,
+    retentionDays: normalizeRetentionDays(row.retention_days ?? retentionDays),
+    updatedBy: row.updated_by ? String(row.updated_by) : null,
+    updatedByName: String(row.updated_by_name ?? 'Super Admin'),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
+export async function fetchCloudRetentionLogs(): Promise<RetentionLogEntry[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from('recycle_bin_retention_logs')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(500);
+  if (error) {
+    if (isMissingRelationError(error)) return [];
+    throw error;
+  }
+  return (data ?? []).map((row) => ({
+    id: String(row.id),
+    logType: (['cleanup', 'restore', 'policy_updated'].includes(
+      String(row.log_type)
+    )
+      ? row.log_type
+      : 'cleanup') as RetentionLogEntry['logType'],
+    scope: (['notifications', 'announcements', 'users', 'requests', 'all'].includes(
+      String(row.scope)
+    )
+      ? row.scope
+      : 'all') as RetentionLogEntry['scope'],
+    targetId: String(row.target_id ?? ''),
+    targetLabel: String(row.target_label ?? ''),
+    itemsPurged: Number(row.items_purged ?? 0),
+    retentionDays:
+      row.retention_days === null || row.retention_days === undefined
+        ? null
+        : Number(row.retention_days),
+    actorId: row.actor_id ? String(row.actor_id) : null,
+    actorName: String(row.actor_name ?? 'Automated Retention Scheduler'),
+    details: String(row.details ?? ''),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export async function rpcRunRecycleBinRetentionCleanup(
+  triggerSource: 'manual' | 'auto_sync' = 'manual'
+): Promise<RetentionCleanupResult | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase.rpc(
+    'run_recycle_bin_retention_cleanup',
+    {
+      p_trigger_source: triggerSource,
+    }
+  );
+  if (error) {
+    if (isMissingRelationError(error)) return null;
+    throw error;
+  }
+  const obj = (data ?? {}) as Record<string, unknown>;
+  return {
+    purgedNotifications: Number(obj.purgedNotifications ?? 0),
+    purgedAnnouncements: Number(obj.purgedAnnouncements ?? 0),
+    purgedUsers: Number(obj.purgedUsers ?? 0),
+    purgedRequests: Number(obj.purgedRequests ?? 0),
+    totalPurged: Number(obj.totalPurged ?? 0),
+    executedAt: String(obj.executedAt ?? new Date().toISOString()),
+  };
+}
+
 
 

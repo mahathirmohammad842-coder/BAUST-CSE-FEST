@@ -4,7 +4,9 @@ export interface PersonalNotificationState {
   saved: boolean;
   pinned: boolean;
   archived: boolean;
+  archivedAt: string | null;
   deleted: boolean;
+  deletedAt: string | null;
   snoozedUntil: string | null;
   reminderNotifiedAt: string | null;
   followUp: boolean;
@@ -68,7 +70,9 @@ export function createDefaultPersonalNotificationState(): PersonalNotificationSt
     saved: false,
     pinned: false,
     archived: false,
+    archivedAt: null,
     deleted: false,
+    deletedAt: null,
     snoozedUntil: null,
     reminderNotifiedAt: null,
     followUp: false,
@@ -108,6 +112,14 @@ export function loadNotificationActionStore(): NotificationActionStore {
         users[userId][notificationId] = {
           ...defaults,
           ...candidate,
+          archivedAt:
+            typeof candidate.archivedAt === 'string'
+              ? candidate.archivedAt
+              : null,
+          deletedAt:
+            typeof candidate.deletedAt === 'string'
+              ? candidate.deletedAt
+              : null,
           snoozedUntil:
             typeof candidate.snoozedUntil === 'string'
               ? candidate.snoozedUntil

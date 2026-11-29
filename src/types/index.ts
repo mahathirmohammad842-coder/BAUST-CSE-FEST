@@ -734,6 +734,24 @@ export interface EventInfoRequest {
   updatedAt: string;
 }
 
+export type EnterpriseNotificationCategory =
+  | 'System'
+  | 'Announcement'
+  | 'Approval'
+  | 'Role Changes'
+  | 'Events'
+  | 'Messages'
+  | 'Security'
+  | 'Alerts';
+
+export type EnterpriseNotificationFilter =
+  | 'All'
+  | 'Unread'
+  | 'Read'
+  | 'High Priority'
+  | 'Archived'
+  | 'Trash';
+
 export interface StaffNotificationAlert {
   id: string;
   userId: string;
@@ -742,7 +760,53 @@ export interface StaffNotificationAlert {
   body: string;
   channel: string;
   priority: string;
+  category?: EnterpriseNotificationCategory | string;
+  senderName?: string;
   isRead: boolean;
   readAt?: string | null;
+  isArchived?: boolean;
+  archivedAt?: string | null;
+  isDeleted?: boolean;
+  deletedAt?: string | null;
   createdAt: string;
 }
+
+export type RetentionScope =
+  | 'notifications'
+  | 'announcements'
+  | 'users'
+  | 'requests';
+
+export type RetentionDaysOption = 7 | 15 | 30 | 60 | 90 | null;
+
+export interface RecycleBinRetentionPolicy {
+  scope: RetentionScope;
+  retentionDays: RetentionDaysOption;
+  updatedBy?: string | null;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface RetentionLogEntry {
+  id: string;
+  logType: 'cleanup' | 'restore' | 'policy_updated';
+  scope: RetentionScope | 'all';
+  targetId: string;
+  targetLabel: string;
+  itemsPurged: number;
+  retentionDays?: number | null;
+  actorId?: string | null;
+  actorName: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface RetentionCleanupResult {
+  purgedNotifications: number;
+  purgedAnnouncements: number;
+  purgedUsers: number;
+  purgedRequests: number;
+  totalPurged: number;
+  executedAt: string;
+}
+

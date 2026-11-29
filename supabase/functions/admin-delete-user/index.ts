@@ -171,7 +171,11 @@ Deno.serve(async (request) => {
     }
 
     // Purge all related application records before removing auth.users
-    await Promise.allSettled([
+    const cleanupResults = await Promise.all([
+      adminClient
+        .from('user_notification_preferences')
+        .delete()
+        .eq('user_id', targetUserId),
       adminClient.from('role_change_logs').delete().eq('user_id', targetUserId),
       adminClient.from('approval_logs').delete().eq('user_id', targetUserId),
       adminClient.from('verification_logs').delete().eq('user_id', targetUserId),
@@ -204,7 +208,16 @@ Deno.serve(async (request) => {
         .from('active_user_sessions')
         .delete()
         .eq('user_id', targetUserId),
+      adminClient.from('activity_logs').delete().eq('user_id', targetUserId),
     ]);
+
+    const failedCleanup = cleanupResults.find((res) => res.error);
+    if (failedCleanup?.error) {
+      console.error('[admin-delete-user] Dependent cleanup error:', failedCleanup.error);
+      return respond(500, {
+        error: `Could not clear dependent user records before deletion: ${failedCleanup.error.message}`,
+      });
+    }
 
     const { error: deleteAuthError } =
       await adminClient.auth.admin.deleteUser(targetUserId);
@@ -212,7 +225,7 @@ Deno.serve(async (request) => {
     if (deleteAuthError) {
       console.error('[admin-delete-user] Auth delete failed:', deleteAuthError);
       await adminClient.from('activity_logs').insert({
-        user_id: null,
+        user_id: actorProfile.id,
         user_email: targetProfile.email,
         user_name: targetProfile.full_name,
         actor_id: actorProfile.id,
@@ -226,8 +239,8 @@ Deno.serve(async (request) => {
       });
     }
 
-    await adminClient.from('activity_logs').insert({
-      user_id: null,
+    const { error: activityError } = await adminClient.from('activity_logs').insert({
+      user_id: actorProfile.id,
       user_email: targetProfile.email,
       user_name: targetProfile.full_name,
       actor_id: actorProfile.id,
@@ -236,6 +249,10 @@ Deno.serve(async (request) => {
       category: 'governance',
       details: `Permanently deleted ${targetProfile.full_name} (${targetProfile.email}) via Edge Function`,
     });
+
+    if (activityError) {
+      console.warn('[admin-delete-user] Activity log warning:', activityError.message);
+    }
 
     console.log(
       `[admin-delete-user] Completed permanent deletion target=${targetUserId}`
@@ -251,7 +268,7 @@ Deno.serve(async (request) => {
       await adminClient
         .from('activity_logs')
         .insert({
-          user_id: null,
+          user_id: actorId,
           user_email: '',
           user_name: targetUserId ?? '',
           actor_id: actorId,

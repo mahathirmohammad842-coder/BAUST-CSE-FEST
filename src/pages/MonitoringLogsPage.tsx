@@ -16,6 +16,7 @@ import type {
   AnnouncementAuditLog,
   ApprovalLog,
   ProfileAuditEvent,
+  RetentionLogEntry,
   RoleChangeLog,
   UserDeletionAuditLog,
   UserProfile,
@@ -29,6 +30,7 @@ interface MonitoringLogsPageProps {
   profiles: UserProfile[];
   deletionAuditLogs: UserDeletionAuditLog[];
   announcementAuditLogs?: AnnouncementAuditLog[];
+  retentionLogs?: RetentionLogEntry[];
   roleChangeLogs: RoleChangeLog[];
   approvalLogs: ApprovalLog[];
   verificationLogs: VerificationLog[];
@@ -42,6 +44,7 @@ interface MonitoringLogsPageProps {
 type AuditCategoryFilter =
   | 'All'
   | 'Deletion & Restore'
+  | 'Retention & Cleanup'
   | 'Announcement Trash'
   | 'Role Change'
   | 'Approval'
@@ -65,6 +68,7 @@ export function MonitoringLogsPage({
   profiles,
   deletionAuditLogs,
   announcementAuditLogs = [],
+  retentionLogs = [],
   roleChangeLogs,
   approvalLogs,
   verificationLogs,
@@ -163,6 +167,15 @@ export function MonitoringLogsPage({
           .join(' · '),
         occurredAt: log.createdAt,
       })),
+      ...retentionLogs.map((log) => ({
+        id: `ret-${log.id}`,
+        category: 'Retention & Cleanup' as const,
+        action: log.logType,
+        actor: log.actorName || 'Automated Retention Scheduler',
+        target: log.targetLabel || log.scope,
+        summary: `${log.details}${log.itemsPurged > 0 ? ` (${log.itemsPurged} purged)` : ''}`,
+        occurredAt: log.createdAt,
+      })),
       ...profileEvents.map((event) => ({
         id: `prof-${event.id}`,
         category: 'Profile & Security' as const,
@@ -196,6 +209,7 @@ export function MonitoringLogsPage({
     profileEvents,
     profileNameMap,
     query,
+    retentionLogs,
     roleChangeLogs,
     verificationLogs,
   ]);
@@ -357,6 +371,7 @@ export function MonitoringLogsPage({
                   [
                     'All',
                     'Deletion & Restore',
+                    'Retention & Cleanup',
                     'Announcement Trash',
                     'Role Change',
                     'Approval',
