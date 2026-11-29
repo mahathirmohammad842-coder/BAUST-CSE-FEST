@@ -789,12 +789,19 @@ export async function deleteCloudAnnouncement(id: string): Promise<void> {
 
 export async function saveCloudAnnouncements(
   announcements: Announcement[],
-  userId: string
+  userId: string,
+  isSuperAdmin = false
 ): Promise<void> {
   if (!supabase) throw new Error('Supabase is not configured.');
-  if (announcements.length === 0) return;
+  const writableAnnouncements = isSuperAdmin
+    ? announcements
+    : announcements.filter(
+        (announcement) =>
+          !announcement.senderId || announcement.senderId === userId
+      );
+  if (writableAnnouncements.length === 0) return;
   const rows = await Promise.all(
-    announcements.map(async (announcement) => {
+    writableAnnouncements.map(async (announcement) => {
       const attachments = await Promise.all(
         announcement.attachments.map(async (attachment) => {
           if (attachment.storagePath) {
@@ -830,7 +837,7 @@ export async function saveCloudAnnouncements(
       return {
         id: announcement.id,
         payload: { ...announcement, attachments },
-        updated_by: userId,
+        updated_by: announcement.senderId || userId,
         updated_at: new Date().toISOString(),
       };
     })

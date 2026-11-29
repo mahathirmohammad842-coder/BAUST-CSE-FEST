@@ -520,9 +520,9 @@ export function UserInboxPage({
       });
     }
 
-    // 2. Cloud `public.notifications` rows (direct personal/system/role/approval alerts)
+    // 2. Cloud `public.notifications` rows addressed to the active user
     for (const alert of staffNotifications) {
-      if (!isSuperAdmin && alert.userId !== activeUser.id) continue;
+      if (alert.userId !== activeUser.id) continue;
       // Avoid duplicate if tied directly to an already-rendered delivered announcement unless archived/deleted differs or Super Admin inspects
       if (
         alert.announcementId &&

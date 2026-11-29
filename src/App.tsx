@@ -757,10 +757,14 @@ export default function App() {
     for (const a of params.announcementsList) {
       if (!a.trashedAt && a.status === 'Delivered') {
         seen.add(`ann:${a.id}:${a.publishedAt || a.createdAt}`);
+        seen.add(`ann-id:${a.id}`);
       }
     }
     for (const alert of params.staffAlertsList ?? []) {
       seen.add(`alert:${alert.id}`);
+      if (alert.announcementId) {
+        seen.add(`ann-id:${alert.announcementId}`);
+      }
     }
     for (const thread of params.messagesList) {
       seen.add(`msg:${thread.id}`);
@@ -1170,8 +1174,7 @@ export default function App() {
       if (active) setCloudAuthReady(true);
     }).catch((error: unknown) => {
       if (!active) return;
-      const message =
-        error instanceof Error ? error.message : 'Unexpected Supabase error.';
+      const message = getSupabaseFailureMessage(error);
       showToast(`Could not restore the Supabase session: ${message}`);
       setCloudAuthReady(true);
     });
@@ -1196,12 +1199,16 @@ export default function App() {
       skipNextAnnouncementSyncRef.current = false;
       return;
     }
-    void saveCloudAnnouncements(announcements, cloudUserId).catch((error: unknown) => {
-      const message =
-        error instanceof Error ? error.message : 'Unexpected Supabase error.';
+    void saveCloudAnnouncements(
+      announcements,
+      cloudUserId,
+      activeRole === 'Super Admin'
+    ).catch((error: unknown) => {
+      const message = getSupabaseFailureMessage(error);
       showToast(`Could not sync announcements with Supabase: ${message}`);
     });
-  }, [activeRole, announcements, cloudAnnouncementsReadyFor, cloudUserId, mode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [announcements, cloudAnnouncementsReadyFor, cloudUserId]);
 
   useEffect(() => {
     if (isSupabaseConfigured) return;
@@ -4688,10 +4695,22 @@ export default function App() {
       }
     }
 
-    // 6. Newly arrived cloud direct notifications (`public.notifications`)
+    // 6. Newly arrived cloud direct notifications (`public.notifications`) addressed to current user
+    const pendingAnnouncementIds = new Set(
+      incoming
+        .map((item) => item.toast.targetId)
+        .filter((id): id is string => Boolean(id))
+    );
     for (const alert of staffNotificationAlerts) {
       if (alert.isDeleted || alert.isArchived || alert.isRead) continue;
-      if (activeRole !== 'Super Admin' && alert.userId !== activeProfileUserId) {
+      if (alert.userId !== activeProfileUserId) continue;
+      if (
+        alert.announcementId &&
+        (pendingAnnouncementIds.has(alert.announcementId) ||
+          seen.has(`ann-id:${alert.announcementId}`) ||
+          announcements.some((a) => a.id === alert.announcementId))
+      ) {
+        seen.add(`alert:${alert.id}`);
         continue;
       }
       const alertKey = `alert:${alert.id}`;
@@ -4732,11 +4751,25 @@ export default function App() {
 
     for (const item of incoming) {
       seen.add(item.key);
+      if (item.key.startsWith('ann:') && item.toast.targetId) {
+        seen.add(`ann-id:${item.toast.targetId}`);
+      }
     }
 
-    let highestEventType: NotificationSoundEventType =
-      incoming[0].toast.eventType;
+    const dedupedIncoming: typeof incoming = [];
+    const batchSignatures = new Set<string>();
     for (const item of incoming) {
+      const sig = `${item.toast.eventType}::${item.toast.title.trim()}::${item.toast.message.trim()}`;
+      if (batchSignatures.has(sig)) continue;
+      batchSignatures.add(sig);
+      dedupedIncoming.push(item);
+    }
+
+    if (dedupedIncoming.length === 0) return;
+
+    let highestEventType: NotificationSoundEventType =
+      dedupedIncoming[0].toast.eventType;
+    for (const item of dedupedIncoming) {
       if (
         NOTIFICATION_EVENT_PRIORITY[item.toast.eventType] >
         NOTIFICATION_EVENT_PRIORITY[highestEventType]
@@ -4751,11 +4784,24 @@ export default function App() {
         if (prefsSnapshot.dndEnabled || prefsSnapshot.muteAll) {
           return;
         }
-        const batchToasts = incoming.slice(0, 3).map((item, idx) => ({
+        const batchToasts = dedupedIncoming.slice(0, 3).map((item, idx) => ({
           ...item.toast,
           audioLocked: idx === 0 && outcome === 'locked',
         }));
-        setEnterpriseToasts((prev) => [...batchToasts, ...prev].slice(0, 6));
+        setEnterpriseToasts((prev) => {
+          const existingSigs = new Set(
+            prev.map(
+              (t) => `${t.eventType}::${t.title.trim()}::${t.message.trim()}`
+            )
+          );
+          const fresh = batchToasts.filter(
+            (t) =>
+              !existingSigs.has(
+                `${t.eventType}::${t.title.trim()}::${t.message.trim()}`
+              )
+          );
+          return [...fresh, ...prev].slice(0, 6);
+        });
       }
     );
   }, [
@@ -5115,8 +5161,11 @@ export default function App() {
     }
     const duplicate: Announcement = {
       ...ann,
-      id: `ann-${Math.floor(200 + Math.random() * 790)}`,
+      id: `ann-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
       title: `${ann.title} (Copy)`,
+      senderId: activeProfileUserId || undefined,
+      senderName: activeProfile.fullName,
+      senderRole: activeRole,
       status: 'Draft',
       publishedAt: undefined,
       totalRecipients: 0,
@@ -5128,6 +5177,7 @@ export default function App() {
       channelBreakdown: [],
       trashedAt: undefined,
       trashedBy: undefined,
+      trashedById: undefined,
     };
     setEditingAnnouncement(duplicate);
     setActiveRoute('composer');
@@ -6046,6 +6096,7 @@ export default function App() {
     setNotificationActionStore(nextState);
     persistCloudNotificationActions(userId, [announcementId], nextState);
 
+    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((ann) => {
         if (ann.id !== announcementId) return ann;
@@ -6183,6 +6234,7 @@ export default function App() {
 
     if (typeof patch.read === 'boolean') {
       const nextRead = patch.read;
+      skipNextAnnouncementSyncRef.current = true;
       setAnnouncements((previous) =>
         previous.map((announcement) => {
           if (!changedIds.has(announcement.id)) return announcement;
@@ -6302,6 +6354,7 @@ export default function App() {
         .map((announcement) => announcement.id),
       nextState
     );
+    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements(nextAnnouncements);
     setStaffNotificationAlerts((prev) =>
       prev.map((item) =>
@@ -6321,6 +6374,7 @@ export default function App() {
     attachmentId?: string,
     attachmentAction: 'view' | 'download' = 'download'
   ) => {
+    skipNextAnnouncementSyncRef.current = true;
     setAnnouncements((prev) =>
       prev.map((ann) => {
         if (ann.id !== announcementId) return ann;
