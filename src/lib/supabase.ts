@@ -314,7 +314,11 @@ export async function fetchCloudProfiles(): Promise<CloudProfile[]> {
 function isMissingRelationError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
-  return code === 'PGRST205' || code === 'PGRST202' || code === '42P01' || code === '42883';
+  if (code === 'PGRST205' || code === 'PGRST202' || code === '42P01' || code === '42883') {
+    return true;
+  }
+  const msg = 'message' in error && typeof error.message === 'string' ? error.message.toLowerCase() : '';
+  return msg.includes('schema cache') || msg.includes('could not find the function');
 }
 
 export async function fetchCloudRoleChangeLogs(): Promise<RoleChangeLog[]> {
@@ -1168,6 +1172,29 @@ export async function fetchCloudAnnouncementAuditLogs(): Promise<
   }));
 }
 
+async function getCurrentStaffContext(): Promise<{
+  userId: string;
+  fullName: string;
+  role: WorkspaceRole;
+}> {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user?.id) throw new Error('Authentication required.');
+  const { data: profile } = await supabase
+    .from('user_profiles')
+    .select('full_name, role, account_status, approval_status')
+    .eq('id', user.id)
+    .maybeSingle();
+  const role = normalizeWorkspaceRole(profile?.role);
+  return {
+    userId: user.id,
+    fullName: String(profile?.full_name ?? user.email ?? 'Staff'),
+    role,
+  };
+}
+
 export async function rpcSoftDeleteAnnouncement(
   announcementId: string,
   notes = ''
@@ -1177,7 +1204,57 @@ export async function rpcSoftDeleteAnnouncement(
     target_announcement_id: announcementId,
     delete_notes: notes,
   });
-  if (error) throw error;
+  if (!error) return;
+  if (!isMissingRelationError(error)) throw error;
+
+  const actor = await getCurrentStaffContext();
+  const nowIso = new Date().toISOString();
+  const { data: annRow, error: fetchErr } = await supabase
+    .from('announcements')
+    .select('id, payload, updated_by')
+    .eq('id', announcementId)
+    .maybeSingle();
+  if (fetchErr) throw fetchErr;
+  if (!annRow) return;
+
+  const payload = (annRow.payload ?? {}) as Record<string, unknown>;
+  const ownerId = String(payload.senderId ?? annRow.updated_by ?? '');
+  if (
+    actor.role !== 'Super Admin' &&
+    (payload.senderRole === 'Super Admin' ||
+      payload.trashedByRole === 'Super Admin' ||
+      (ownerId && ownerId !== actor.userId))
+  ) {
+    throw new Error('Organizers can only delete notices they created.');
+  }
+
+  const nextPayload = {
+    ...payload,
+    trashedAt: nowIso,
+    trashedBy: actor.fullName,
+    trashedById: actor.userId,
+    trashedByRole: actor.role,
+    updatedAt: nowIso,
+  };
+  const { error: updErr } = await supabase
+    .from('announcements')
+    .update({ payload: nextPayload, updated_by: actor.userId, updated_at: nowIso })
+    .eq('id', announcementId);
+  if (updErr) throw updErr;
+
+  await supabase
+    .from('notifications')
+    .update({
+      is_deleted: true,
+      deleted_at: nowIso,
+      is_archived: false,
+      archived_at: null,
+      deleted_by_super_admin: actor.role === 'Super Admin',
+      deleted_by_role: actor.role,
+      deleted_by: actor.userId,
+      deleted_by_name: actor.fullName,
+    })
+    .eq('announcement_id', announcementId);
 }
 
 export async function rpcRestoreAnnouncement(
@@ -1189,7 +1266,51 @@ export async function rpcRestoreAnnouncement(
     target_announcement_id: announcementId,
     restore_notes: notes,
   });
-  if (error) throw error;
+  if (!error) return;
+  if (!isMissingRelationError(error)) throw error;
+
+  const actor = await getCurrentStaffContext();
+  const nowIso = new Date().toISOString();
+  const { data: annRow, error: fetchErr } = await supabase
+    .from('announcements')
+    .select('id, payload, updated_by')
+    .eq('id', announcementId)
+    .maybeSingle();
+  if (fetchErr) throw fetchErr;
+  if (!annRow) return;
+
+  const payload = { ...((annRow.payload ?? {}) as Record<string, unknown>) };
+  if (
+    actor.role !== 'Super Admin' &&
+    (payload.trashedByRole === 'Super Admin' || payload.senderRole === 'Super Admin')
+  ) {
+    throw new Error('Notices authored or deleted by a Super Admin can only be restored by a Super Admin.');
+  }
+  delete payload.trashedAt;
+  delete payload.trashedBy;
+  delete payload.trashedById;
+  delete payload.trashedByRole;
+  payload.restoredAt = nowIso;
+  payload.restoredBy = actor.fullName;
+  payload.updatedAt = nowIso;
+
+  const { error: updErr } = await supabase
+    .from('announcements')
+    .update({ payload, updated_by: actor.userId, updated_at: nowIso })
+    .eq('id', announcementId);
+  if (updErr) throw updErr;
+
+  await supabase
+    .from('notifications')
+    .update({
+      is_deleted: false,
+      deleted_at: null,
+      deleted_by_super_admin: false,
+      deleted_by_role: '',
+      deleted_by: null,
+      deleted_by_name: '',
+    })
+    .eq('announcement_id', announcementId);
 }
 
 export async function rpcPermanentDeleteAnnouncement(
@@ -1201,7 +1322,33 @@ export async function rpcPermanentDeleteAnnouncement(
     target_announcement_id: announcementId,
     delete_notes: notes,
   });
-  if (error) throw error;
+  if (!error) return;
+  if (!isMissingRelationError(error)) throw error;
+
+  const actor = await getCurrentStaffContext();
+  const { data: annRow } = await supabase
+    .from('announcements')
+    .select('id, payload, updated_by')
+    .eq('id', announcementId)
+    .maybeSingle();
+  if (annRow && actor.role !== 'Super Admin') {
+    const payload = (annRow.payload ?? {}) as Record<string, unknown>;
+    const ownerId = String(payload.senderId ?? annRow.updated_by ?? '');
+    if (
+      payload.trashedByRole === 'Super Admin' ||
+      payload.senderRole === 'Super Admin' ||
+      (ownerId && ownerId !== actor.userId)
+    ) {
+      throw new Error('Only a Super Admin can permanently delete this notice.');
+    }
+  }
+
+  await supabase.from('notification_retry_history').delete().eq('announcement_id', announcementId);
+  await supabase.from('notification_delivery_logs').delete().eq('announcement_id', announcementId);
+  await supabase.from('notifications').delete().eq('announcement_id', announcementId);
+  await supabase.from('personal_notification_actions').delete().eq('notification_id', announcementId);
+  const { error: delErr } = await supabase.from('announcements').delete().eq('id', announcementId);
+  if (delErr) throw delErr;
 }
 
 export async function rpcLogAnnouncementAudit(
@@ -1486,15 +1633,15 @@ export async function rpcStaffRespondEventInfoRequest(
 
 export async function fetchStaffNotificationAlerts(
   userId: string,
-  includeAllForSuperAdmin = false
+  includeAllForStaff = false
 ): Promise<StaffNotificationAlert[]> {
   if (!supabase) return [];
   let query = supabase
     .from('notifications')
     .select('*')
     .order('created_at', { ascending: false })
-    .limit(250);
-  if (!includeAllForSuperAdmin) {
+    .limit(500);
+  if (!includeAllForStaff) {
     query = query.eq('user_id', userId);
   }
   const { data, error } = await query;
@@ -1519,6 +1666,7 @@ export async function fetchStaffNotificationAlerts(
     isDeleted: Boolean(row.is_deleted),
     deletedAt: row.deleted_at ? String(row.deleted_at) : null,
     deletedBySuperAdmin: Boolean(row.deleted_by_super_admin),
+    deletedByRole: row.deleted_by_role ? String(row.deleted_by_role) : '',
     deletedBy: row.deleted_by ? String(row.deleted_by) : null,
     deletedByName: row.deleted_by_name ? String(row.deleted_by_name) : '',
     createdAt: String(row.created_at),
@@ -1555,10 +1703,19 @@ export async function rpcUpdateMyNotificationState(
   });
   if (error) {
     if (isMissingRelationError(error)) {
+      const nowIso = new Date().toISOString();
       const updates: Record<string, unknown> = {};
       if (typeof patch.isRead === 'boolean') {
         updates.is_read = patch.isRead;
-        updates.read_at = patch.isRead ? new Date().toISOString() : null;
+        updates.read_at = patch.isRead ? nowIso : null;
+      }
+      if (typeof patch.isArchived === 'boolean') {
+        updates.is_archived = patch.isArchived;
+        updates.archived_at = patch.isArchived ? nowIso : null;
+      }
+      if (typeof patch.isDeleted === 'boolean') {
+        updates.is_deleted = patch.isDeleted;
+        updates.deleted_at = patch.isDeleted ? nowIso : null;
       }
       if (Object.keys(updates).length > 0) {
         await supabase.from('notifications').update(updates).eq('id', notificationId);
@@ -1586,12 +1743,102 @@ export async function rpcSuperAdminDeleteNotification(
     target_notification_id: notificationId,
     p_permanent: permanent,
   });
-  if (error) throw error;
-  const obj = (data ?? {}) as Record<string, unknown>;
-  return {
-    affectedCount: Number(obj.affectedCount ?? 0),
-    announcementId: obj.announcementId ? String(obj.announcementId) : null,
-  };
+  if (!error) {
+    const obj = (data ?? {}) as Record<string, unknown>;
+    return {
+      affectedCount: Number(obj.affectedCount ?? 0),
+      announcementId: obj.announcementId ? String(obj.announcementId) : null,
+    };
+  }
+  if (!isMissingRelationError(error)) throw error;
+
+  // Direct RLS-authenticated fallback when RPC isn't yet in schema cache
+  const actor = await getCurrentStaffContext();
+  const { data: notifRow, error: fetchErr } = await supabase
+    .from('notifications')
+    .select('*')
+    .eq('id', notificationId)
+    .maybeSingle();
+  if (fetchErr) throw fetchErr;
+  if (!notifRow) return { affectedCount: 0, announcementId: null };
+
+  if (
+    actor.role !== 'Super Admin' &&
+    (notifRow.deleted_by_super_admin || notifRow.deleted_by_role === 'Super Admin')
+  ) {
+    throw new Error('Notifications deleted by a Super Admin cannot be modified by an Organizer.');
+  }
+
+  const annId = notifRow.announcement_id ? String(notifRow.announcement_id).trim() : '';
+  if (annId) {
+    if (permanent) {
+      await rpcPermanentDeleteAnnouncement(annId, 'Deleted permanently');
+    } else {
+      await rpcSoftDeleteAnnouncement(annId, 'Deleted globally');
+    }
+    return { affectedCount: 1, announcementId: annId };
+  }
+
+  const targetMinute = String(notifRow.created_at ?? '').slice(0, 16);
+  const { data: siblingRows } = await supabase
+    .from('notifications')
+    .select('id, created_at, deleted_by_super_admin, deleted_by_role')
+    .eq('title', String(notifRow.title ?? ''))
+    .eq('body', String(notifRow.body ?? ''))
+    .eq('sender_name', String(notifRow.sender_name ?? ''))
+    .is('announcement_id', null);
+
+  const targetIds = (siblingRows ?? [])
+    .filter((row) => {
+      if (row.id === notificationId) return true;
+      if (targetMinute && String(row.created_at ?? '').slice(0, 16) !== targetMinute) {
+        return false;
+      }
+      if (
+        actor.role !== 'Super Admin' &&
+        (row.deleted_by_super_admin || row.deleted_by_role === 'Super Admin')
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((row) => String(row.id));
+
+  if (!targetIds.includes(notificationId)) {
+    targetIds.push(notificationId);
+  }
+
+  const nowIso = new Date().toISOString();
+  if (permanent) {
+    await supabase
+      .from('personal_notification_actions')
+      .delete()
+      .in(
+        'notification_id',
+        targetIds.map((id) => `cloud-alert:${id}`)
+      );
+    const { error: delErr } = await supabase
+      .from('notifications')
+      .delete()
+      .in('id', targetIds);
+    if (delErr) throw delErr;
+  } else {
+    const { error: updErr } = await supabase
+      .from('notifications')
+      .update({
+        is_deleted: true,
+        deleted_at: nowIso,
+        is_archived: false,
+        archived_at: null,
+        deleted_by_super_admin: actor.role === 'Super Admin',
+        deleted_by_role: actor.role,
+        deleted_by: actor.userId,
+        deleted_by_name: actor.fullName,
+      })
+      .in('id', targetIds);
+    if (updErr) throw updErr;
+  }
+  return { affectedCount: targetIds.length, announcementId: null };
 }
 
 export async function rpcSuperAdminRestoreNotification(
@@ -1601,12 +1848,81 @@ export async function rpcSuperAdminRestoreNotification(
   const { data, error } = await supabase.rpc('super_admin_restore_notification', {
     target_notification_id: notificationId,
   });
-  if (error) throw error;
-  const obj = (data ?? {}) as Record<string, unknown>;
-  return {
-    restoredCount: Number(obj.restoredCount ?? 0),
-    announcementId: obj.announcementId ? String(obj.announcementId) : null,
-  };
+  if (!error) {
+    const obj = (data ?? {}) as Record<string, unknown>;
+    return {
+      restoredCount: Number(obj.restoredCount ?? 0),
+      announcementId: obj.announcementId ? String(obj.announcementId) : null,
+    };
+  }
+  if (!isMissingRelationError(error)) throw error;
+
+  const actor = await getCurrentStaffContext();
+  const { data: notifRow, error: fetchErr } = await supabase
+    .from('notifications')
+    .select('*')
+    .eq('id', notificationId)
+    .maybeSingle();
+  if (fetchErr) throw fetchErr;
+  if (!notifRow) return { restoredCount: 0, announcementId: null };
+
+  if (
+    actor.role !== 'Super Admin' &&
+    (notifRow.deleted_by_super_admin || notifRow.deleted_by_role === 'Super Admin')
+  ) {
+    throw new Error('Notifications deleted by a Super Admin can only be restored by a Super Admin.');
+  }
+
+  const annId = notifRow.announcement_id ? String(notifRow.announcement_id).trim() : '';
+  if (annId) {
+    await rpcRestoreAnnouncement(annId, 'Restored globally');
+    return { restoredCount: 1, announcementId: annId };
+  }
+
+  const targetMinute = String(notifRow.created_at ?? '').slice(0, 16);
+  const { data: siblingRows } = await supabase
+    .from('notifications')
+    .select('id, created_at, deleted_by_super_admin, deleted_by_role')
+    .eq('title', String(notifRow.title ?? ''))
+    .eq('body', String(notifRow.body ?? ''))
+    .eq('sender_name', String(notifRow.sender_name ?? ''))
+    .is('announcement_id', null);
+
+  const targetIds = (siblingRows ?? [])
+    .filter((row) => {
+      if (row.id === notificationId) return true;
+      if (targetMinute && String(row.created_at ?? '').slice(0, 16) !== targetMinute) {
+        return false;
+      }
+      if (
+        actor.role !== 'Super Admin' &&
+        (row.deleted_by_super_admin || row.deleted_by_role === 'Super Admin')
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((row) => String(row.id));
+
+  if (!targetIds.includes(notificationId)) {
+    targetIds.push(notificationId);
+  }
+
+  const { error: updErr } = await supabase
+    .from('notifications')
+    .update({
+      is_deleted: false,
+      deleted_at: null,
+      is_archived: false,
+      archived_at: null,
+      deleted_by_super_admin: false,
+      deleted_by_role: '',
+      deleted_by: null,
+      deleted_by_name: '',
+    })
+    .in('id', targetIds);
+  if (updErr) throw updErr;
+  return { restoredCount: targetIds.length, announcementId: null };
 }
 
 export async function rpcSuperAdminEmptyNotificationTrash(): Promise<{
@@ -1616,12 +1932,66 @@ export async function rpcSuperAdminEmptyNotificationTrash(): Promise<{
 }> {
   if (!supabase) throw new Error('Supabase is not configured.');
   const { data, error } = await supabase.rpc('super_admin_empty_notification_trash');
-  if (error) throw error;
-  const obj = (data ?? {}) as Record<string, unknown>;
+  if (!error) {
+    const obj = (data ?? {}) as Record<string, unknown>;
+    return {
+      purgedAnnouncements: Number(obj.purgedAnnouncements ?? 0),
+      purgedNotifications: Number(obj.purgedNotifications ?? 0),
+      totalPurged: Number(obj.totalPurged ?? 0),
+    };
+  }
+  if (!isMissingRelationError(error)) throw error;
+
+  const actor = await getCurrentStaffContext();
+  const isSuper = actor.role === 'Super Admin';
+  let purgedAnnouncements = 0;
+  let purgedNotifications = 0;
+
+  const { data: annRows } = await supabase
+    .from('announcements')
+    .select('id, payload, updated_by');
+  for (const row of annRows ?? []) {
+    const payload = (row.payload ?? {}) as Record<string, unknown>;
+    if (!payload.trashedAt) continue;
+    const ownerId = String(payload.senderId ?? row.updated_by ?? '');
+    if (
+      isSuper ||
+      (payload.trashedByRole !== 'Super Admin' &&
+        payload.senderRole !== 'Super Admin' &&
+        (!ownerId || ownerId === actor.userId))
+    ) {
+      await rpcPermanentDeleteAnnouncement(String(row.id), 'Emptied Notification Trash').catch(() => {});
+      purgedAnnouncements += 1;
+    }
+  }
+
+  const { data: trashedNotifs, error: listErr } = await supabase
+    .from('notifications')
+    .select('id, user_id, deleted_by, deleted_by_super_admin, deleted_by_role')
+    .eq('is_deleted', true);
+  if (listErr && !isMissingRelationError(listErr)) throw listErr;
+
+  const deletableIds = (trashedNotifs ?? [])
+    .filter((row) => {
+      if (isSuper) return true;
+      if (row.deleted_by_super_admin || row.deleted_by_role === 'Super Admin') return false;
+      return row.deleted_by === actor.userId || row.user_id === actor.userId;
+    })
+    .map((row) => String(row.id));
+
+  if (deletableIds.length > 0) {
+    const { error: delErr } = await supabase
+      .from('notifications')
+      .delete()
+      .in('id', deletableIds);
+    if (delErr) throw delErr;
+    purgedNotifications = deletableIds.length;
+  }
+
   return {
-    purgedAnnouncements: Number(obj.purgedAnnouncements ?? 0),
-    purgedNotifications: Number(obj.purgedNotifications ?? 0),
-    totalPurged: Number(obj.totalPurged ?? 0),
+    purgedAnnouncements,
+    purgedNotifications,
+    totalPurged: purgedAnnouncements + purgedNotifications,
   };
 }
 

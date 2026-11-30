@@ -91,6 +91,7 @@ import { computeRetentionCountdown } from '../utils/retentionUtils';
 
 interface UserInboxPageProps {
   activeRole: WorkspaceRole;
+  managementRole?: WorkspaceRole;
   approvalStatus?: ApprovalStatus;
   activeUser: SystemUser;
   announcements: Announcement[];
@@ -350,6 +351,7 @@ function toIsoDateKey(iso: string): string {
 
 export function UserInboxPage({
   activeRole,
+  managementRole,
   approvalStatus = 'Approved',
   activeUser,
   announcements,
@@ -394,9 +396,12 @@ export function UserInboxPage({
   onGlobalRestoreNotification,
   onEmptyNotificationTrash,
 }: UserInboxPageProps) {
+  const effectiveStaffRole = managementRole ?? activeRole;
   const isSuperAdmin = activeRole === 'Super Admin';
+  const isStaffGlobalManager =
+    effectiveStaffRole === 'Super Admin' || effectiveStaffRole === 'Organizer';
   const canGlobalManage = Boolean(
-    isSuperAdmin &&
+    isStaffGlobalManager &&
       (onGlobalDeleteAnnouncement || onGlobalDeleteNotification)
   );
 
@@ -542,10 +547,20 @@ export function UserInboxPage({
       }
     }
 
-    // 1. Delivered announcements visible to active role (Super Admin Center also surfaces globally trashed delivered notices in Trash)
+    // 1. Delivered announcements visible to active role (Staff managers also see eligible globally trashed notices in Trash)
     for (const notice of announcements) {
       const isGloballyTrashed = Boolean(notice.trashedAt);
-      if (isGloballyTrashed && !canGlobalManage) continue;
+      if (isGloballyTrashed) {
+        if (!canGlobalManage) continue;
+        if (
+          !isSuperAdmin &&
+          (notice.trashedByRole === 'Super Admin' ||
+            notice.senderRole === 'Super Admin' ||
+            (notice.senderId && notice.senderId !== activeUser.id))
+        ) {
+          continue;
+        }
+      }
       if (notice.status !== 'Delivered') continue;
       if (!isSuperAdmin && !isAnnouncementVisibleToRole(notice, activeRole)) {
         continue;
@@ -612,7 +627,13 @@ export function UserInboxPage({
     // 2. Cloud `public.notifications` rows addressed to the active user
     for (const alert of staffNotifications) {
       if (alert.userId !== activeUser.id) continue;
-      if (alert.deletedBySuperAdmin && !canGlobalManage) continue;
+      if (
+        (alert.deletedBySuperAdmin || alert.deletedByRole === 'Super Admin') &&
+        !isSuperAdmin
+      ) {
+        continue;
+      }
+      if (alert.deletedByRole === 'Organizer' && !canGlobalManage) continue;
       if (alert.announcementId) {
         if (globalTrashedSet.has(alert.announcementId)) continue;
         if (seenAnnouncementIds.has(alert.announcementId)) continue;
@@ -632,10 +653,23 @@ export function UserInboxPage({
           ? 'Announcement'
           : rawAlertCategory;
       const alertDeletedBy = alert.deletedByName
-        ? `${alert.deletedByName}${alert.deletedBySuperAdmin ? ' (Super Admin)' : ''}`
-        : alert.deletedBySuperAdmin
+        ? `${alert.deletedByName}${
+            alert.deletedBySuperAdmin || alert.deletedByRole === 'Super Admin'
+              ? ' (Super Admin)'
+              : alert.deletedByRole === 'Organizer'
+                ? ' (Organizer)'
+                : ''
+          }`
+        : alert.deletedBySuperAdmin || alert.deletedByRole === 'Super Admin'
           ? 'Super Admin'
-          : undefined;
+          : alert.deletedByRole === 'Organizer'
+            ? 'Organizer'
+            : undefined;
+      const isGlobalAlertTrash = Boolean(
+        alert.deletedBySuperAdmin ||
+          alert.deletedByRole === 'Super Admin' ||
+          alert.deletedByRole === 'Organizer'
+      );
       items.push({
         id: itemId,
         sourceKind: 'cloud-alert',
@@ -657,7 +691,7 @@ export function UserInboxPage({
         isPinned: false,
         cloudAlert: alert,
         stateKey: itemId,
-        globallyTrashed: Boolean(alert.deletedBySuperAdmin),
+        globallyTrashed: isGlobalAlertTrash,
         deletedByLabel: alertDeletedBy,
         metadata: [
           { label: 'Channel', value: alert.channel || 'In-App' },
@@ -1097,9 +1131,49 @@ export function UserInboxPage({
     );
   };
 
-  const isGloballyManagedItem = (item: UnifiedNotificationItem) =>
-    canGlobalManage &&
-    (item.sourceKind === 'announcement' || item.sourceKind === 'cloud-alert');
+  const isGloballyManagedItem = (item: UnifiedNotificationItem) => {
+    if (!canGlobalManage) return false;
+    if (item.sourceKind === 'announcement' && item.announcement) {
+      if (isSuperAdmin) return true;
+      return (
+        item.announcement.senderRole !== 'Super Admin' &&
+        item.announcement.trashedByRole !== 'Super Admin' &&
+        (!item.announcement.senderId || item.announcement.senderId === activeUser.id)
+      );
+    }
+    if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+      if (isSuperAdmin) return true;
+      if (
+        item.cloudAlert.deletedBySuperAdmin ||
+        item.cloudAlert.deletedByRole === 'Super Admin'
+      ) {
+        return false;
+      }
+      if (
+        item.category === 'System' ||
+        item.category === 'Approval' ||
+        item.category === 'Role Changes' ||
+        item.category === 'Security'
+      ) {
+        return false;
+      }
+      if (item.cloudAlert.announcementId) {
+        const linkedAnn = announcements.find(
+          (a) => a.id === item.cloudAlert?.announcementId
+        );
+        if (
+          linkedAnn &&
+          (linkedAnn.senderRole === 'Super Admin' ||
+            linkedAnn.trashedByRole === 'Super Admin' ||
+            (linkedAnn.senderId && linkedAnn.senderId !== activeUser.id))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  };
 
   const executeSingleTrashMutation = async (
     item: UnifiedNotificationItem,
@@ -1108,7 +1182,7 @@ export function UserInboxPage({
   ) => {
     setTrashActionBusy(true);
     try {
-      if (canGlobalManage && item.sourceKind === 'announcement' && item.announcement) {
+      if (isGloballyManagedItem(item) && item.sourceKind === 'announcement' && item.announcement) {
         if (permanent) {
           const err = await onGlobalPermanentDeleteAnnouncement?.(
             item.announcement.id
@@ -1142,7 +1216,7 @@ export function UserInboxPage({
         }
       }
 
-      if (canGlobalManage && item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+      if (isGloballyManagedItem(item) && item.sourceKind === 'cloud-alert' && item.cloudAlert) {
         if (permanent || nextDeleted) {
           const err = await onGlobalDeleteNotification?.(
             item.cloudAlert.id,
@@ -3266,7 +3340,7 @@ export function UserInboxPage({
         </div>
       </Modal>
 
-      {/* Global Super Admin Delete Confirmation Modal */}
+      {/* Global Staff Delete Confirmation Modal */}
       <Modal
         open={pendingTrashConfirm !== null}
         onClose={() => !trashActionBusy && setPendingTrashConfirm(null)}
@@ -3275,7 +3349,7 @@ export function UserInboxPage({
             ? `Delete ${pendingTrashConfirm.items.length} Notifications Globally?`
             : 'Delete Notification Globally?'
         }
-        subtitle="Super Admin deletion removes notifications across all connected users immediately."
+        subtitle="Global deletion removes notifications across all connected users immediately."
         dangerHeader
         maxWidthClass="max-w-md"
         footer={
@@ -3336,7 +3410,7 @@ export function UserInboxPage({
             </p>
           )}
           <p className="leading-relaxed">
-            Deleting as Super Admin hides this notification from every Organizer and Participant inbox, dashboard unread counter, and alert queue in real time. Move to Trash retains it for recovery until retention expiry, or purge it permanently now.
+            Deleting as {effectiveStaffRole} hides this notification from every Organizer and Participant inbox, dashboard unread counter, and alert queue in real time. Move to Trash retains it for recovery until retention expiry, or purge it permanently now.
           </p>
         </div>
       </Modal>

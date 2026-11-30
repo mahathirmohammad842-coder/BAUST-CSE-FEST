@@ -125,7 +125,8 @@ export function DeliveryDetailPage({
 
   const isLockedBySuperAdmin =
     activeRole !== 'Super Admin' &&
-    selectedAnnouncement.trashedByRole === 'Super Admin';
+    (selectedAnnouncement.trashedByRole === 'Super Admin' ||
+      selectedAnnouncement.senderRole === 'Super Admin');
   const canManageAnnouncement =
     !isLockedBySuperAdmin &&
     (activeRole === 'Super Admin' ||

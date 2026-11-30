@@ -770,6 +770,7 @@ export interface StaffNotificationAlert {
   isDeleted?: boolean;
   deletedAt?: string | null;
   deletedBySuperAdmin?: boolean;
+  deletedByRole?: string;
   deletedBy?: string | null;
   deletedByName?: string;
   createdAt: string;

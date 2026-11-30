@@ -1043,7 +1043,7 @@ export default function App() {
         ),
         fetchStaffNotificationAlerts(
           verifiedId,
-          currentProfile.role === 'Super Admin'
+          isStaff
         ).catch(() => []),
         fetchCloudRetentionPolicies().catch(() => DEFAULT_RETENTION_POLICIES),
         currentProfile.role === 'Super Admin'
@@ -1693,9 +1693,13 @@ export default function App() {
   const loadCloudStaffAlertsState = async (): Promise<void> => {
     if (!isSupabaseConfigured || !supabase || !cloudUserId) return;
     try {
+      const canLoadStaffAlerts = canAccessOrganizerWorkspace(
+        activeRole,
+        activeProfile.approvalStatus
+      );
       const alerts = await fetchStaffNotificationAlerts(
         cloudUserId,
-        activeRole === 'Super Admin'
+        canLoadStaffAlerts
       );
       setStaffNotificationAlerts(alerts);
     } catch (error) {
@@ -1813,6 +1817,24 @@ export default function App() {
     return null;
   };
 
+  const isAlertLockedBySuperAdmin = (alert?: StaffNotificationAlert | null): boolean => {
+    if (!alert || activeRole === 'Super Admin') return false;
+    if (alert.deletedBySuperAdmin || alert.deletedByRole === 'Super Admin') {
+      return true;
+    }
+    if (alert.announcementId) {
+      const linkedAnn = announcements.find((a) => a.id === alert.announcementId);
+      if (
+        linkedAnn &&
+        (linkedAnn.trashedByRole === 'Super Admin' ||
+          linkedAnn.senderRole === 'Super Admin')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const handleUpdateStaffNotificationState = async (
     notificationId: string,
     patch: { isRead?: boolean; isArchived?: boolean; isDeleted?: boolean }
@@ -1823,10 +1845,13 @@ export default function App() {
     if (
       patch.isDeleted === false &&
       activeRole !== 'Super Admin' &&
-      targetAlert?.deletedBySuperAdmin
+      (targetAlert?.deletedBySuperAdmin ||
+        targetAlert?.deletedByRole === 'Super Admin' ||
+        (targetAlert?.deletedByRole === 'Organizer' &&
+          targetAlert.deletedBy !== activeProfileUserId))
     ) {
       showToast(
-        'This notification was deleted by a Super Admin and cannot be restored.'
+        'This notification was globally deleted by staff and cannot be restored.'
       );
       return;
     }
@@ -1855,9 +1880,12 @@ export default function App() {
                       isArchived: false,
                       archivedAt: null,
                       deletedBySuperAdmin: activeRole === 'Super Admin',
+                      deletedByRole:
+                        activeRole === 'Super Admin' ? 'Super Admin' : 'Self',
                     }
                   : {
                       deletedBySuperAdmin: false,
+                      deletedByRole: '',
                     }),
               }
             : {}),
@@ -1887,7 +1915,7 @@ export default function App() {
       (n) => n.id === notificationId
     );
     if (isCloudAlert) {
-      if (activeRole === 'Super Admin') {
+      if (canAccessOrganizerWorkspace(activeRole, activeProfile.approvalStatus)) {
         const err = await handleGlobalRestoreNotification(notificationId);
         if (err) showToast(err);
         return;
@@ -1912,9 +1940,9 @@ export default function App() {
     notificationId: string,
     permanent = false
   ): Promise<string | null> => {
-    if (activeRole !== 'Super Admin') {
+    if (!canAccessOrganizerWorkspace(activeRole, activeProfile.approvalStatus)) {
       const msg =
-        'Only a Super Admin can delete notifications globally across all users.';
+        'Only a Super Admin or approved Organizer can delete notifications globally.';
       showToast(msg);
       return msg;
     }
@@ -1922,7 +1950,29 @@ export default function App() {
     const targetAlert = staffNotificationAlerts.find(
       (item) => item.id === notificationId
     );
+    if (isAlertLockedBySuperAdmin(targetAlert)) {
+      const msg =
+        'Notifications authored or deleted by a Super Admin cannot be deleted or modified by an Organizer.';
+      showToast(msg);
+      return msg;
+    }
+
     const linkedAnnouncementId = targetAlert?.announcementId?.trim() || '';
+    if (linkedAnnouncementId && activeRole !== 'Super Admin') {
+      const linkedAnn = announcements.find((a) => a.id === linkedAnnouncementId);
+      if (
+        linkedAnn &&
+        linkedAnn.senderId &&
+        activeProfileUserId &&
+        linkedAnn.senderId !== activeProfileUserId
+      ) {
+        const msg =
+          'Organizers can only globally delete notifications from notices they created.';
+        showToast(msg);
+        return msg;
+      }
+    }
+
     const actor = getProfileActor();
     const nowIso = new Date().toISOString();
 
@@ -1936,13 +1986,29 @@ export default function App() {
       }
     }
 
+    const matchesSameBatch = (item: StaffNotificationAlert) => {
+      if (item.id === notificationId) return true;
+      if (linkedAnnouncementId && item.announcementId === linkedAnnouncementId) {
+        return true;
+      }
+      if (
+        targetAlert &&
+        !linkedAnnouncementId &&
+        !item.announcementId &&
+        item.title === targetAlert.title &&
+        item.body === targetAlert.body &&
+        (item.senderName ?? '') === (targetAlert.senderName ?? '') &&
+        item.createdAt.slice(0, 16) === targetAlert.createdAt.slice(0, 16) &&
+        !isAlertLockedBySuperAdmin(item)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     if (permanent) {
       setStaffNotificationAlerts((prev) =>
-        prev.filter(
-          (item) =>
-            item.id !== notificationId &&
-            (!linkedAnnouncementId || item.announcementId !== linkedAnnouncementId)
-        )
+        prev.filter((item) => !matchesSameBatch(item))
       );
       if (linkedAnnouncementId) {
         setAnnouncements((prev) =>
@@ -1958,18 +2024,15 @@ export default function App() {
     } else {
       setStaffNotificationAlerts((prev) =>
         prev.map((item) => {
-          const matches =
-            item.id === notificationId ||
-            (Boolean(linkedAnnouncementId) &&
-              item.announcementId === linkedAnnouncementId);
-          if (!matches) return item;
+          if (!matchesSameBatch(item)) return item;
           return {
             ...item,
             isDeleted: true,
             deletedAt: nowIso,
             isArchived: false,
             archivedAt: null,
-            deletedBySuperAdmin: true,
+            deletedBySuperAdmin: activeRole === 'Super Admin',
+            deletedByRole: activeRole,
             deletedBy: actor.actorId,
             deletedByName: actor.actorName,
           };
@@ -1984,7 +2047,7 @@ export default function App() {
                   trashedAt: nowIso,
                   trashedBy: actor.actorName,
                   trashedById: activeProfileUserId || actor.actorId,
-                  trashedByRole: 'Super Admin',
+                  trashedByRole: activeRole,
                 }
               : a
           )
@@ -2015,9 +2078,9 @@ export default function App() {
   const handleGlobalRestoreNotification = async (
     notificationId: string
   ): Promise<string | null> => {
-    if (activeRole !== 'Super Admin') {
+    if (!canAccessOrganizerWorkspace(activeRole, activeProfile.approvalStatus)) {
       const msg =
-        'Only a Super Admin can globally restore deleted notifications.';
+        'Only a Super Admin or approved Organizer can globally restore notifications.';
       showToast(msg);
       return msg;
     }
@@ -2025,6 +2088,13 @@ export default function App() {
     const targetAlert = staffNotificationAlerts.find(
       (item) => item.id === notificationId
     );
+    if (isAlertLockedBySuperAdmin(targetAlert)) {
+      const msg =
+        'Notifications deleted by a Super Admin can only be restored by a Super Admin.';
+      showToast(msg);
+      return msg;
+    }
+
     const linkedAnnouncementId = targetAlert?.announcementId?.trim() || '';
     const actor = getProfileActor();
     const nowIso = new Date().toISOString();
@@ -2039,13 +2109,29 @@ export default function App() {
       }
     }
 
+    const matchesSameBatch = (item: StaffNotificationAlert) => {
+      if (item.id === notificationId) return true;
+      if (linkedAnnouncementId && item.announcementId === linkedAnnouncementId) {
+        return true;
+      }
+      if (
+        targetAlert &&
+        !linkedAnnouncementId &&
+        !item.announcementId &&
+        item.title === targetAlert.title &&
+        item.body === targetAlert.body &&
+        (item.senderName ?? '') === (targetAlert.senderName ?? '') &&
+        item.createdAt.slice(0, 16) === targetAlert.createdAt.slice(0, 16) &&
+        !isAlertLockedBySuperAdmin(item)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     setStaffNotificationAlerts((prev) =>
       prev.map((item) => {
-        const matches =
-          item.id === notificationId ||
-          (Boolean(linkedAnnouncementId) &&
-            item.announcementId === linkedAnnouncementId);
-        if (!matches) return item;
+        if (!matchesSameBatch(item)) return item;
         return {
           ...item,
           isDeleted: false,
@@ -2053,6 +2139,7 @@ export default function App() {
           isArchived: false,
           archivedAt: null,
           deletedBySuperAdmin: false,
+          deletedByRole: '',
           deletedBy: null,
           deletedByName: '',
         };
@@ -2093,8 +2180,9 @@ export default function App() {
   };
 
   const handleEmptyNotificationTrash = async (): Promise<string | null> => {
-    if (activeRole !== 'Super Admin') {
-      const msg = 'Only a Super Admin can empty notification trash globally.';
+    if (!canAccessOrganizerWorkspace(activeRole, activeProfile.approvalStatus)) {
+      const msg =
+        'Only a Super Admin or approved Organizer can empty notification trash.';
       showToast(msg);
       return msg;
     }
@@ -2109,22 +2197,38 @@ export default function App() {
       }
     }
 
-    const trashedAnnIds = new Set(
-      announcements.filter((a) => Boolean(a.trashedAt)).map((a) => a.id)
+    const canPurgeAnn = (a: Announcement) =>
+      Boolean(a.trashedAt) &&
+      (activeRole === 'Super Admin' ||
+        (a.trashedByRole !== 'Super Admin' &&
+          a.senderRole !== 'Super Admin' &&
+          (!a.senderId ||
+            !activeProfileUserId ||
+            a.senderId === activeProfileUserId)));
+
+    const purgedAnnIds = new Set(
+      announcements.filter(canPurgeAnn).map((a) => a.id)
     );
-    setAnnouncements((prev) => prev.filter((a) => !a.trashedAt));
+    setAnnouncements((prev) => prev.filter((a) => !canPurgeAnn(a)));
     setStaffNotificationAlerts((prev) =>
-      prev.filter(
-        (item) =>
-          !item.isDeleted &&
-          (!item.announcementId || !trashedAnnIds.has(item.announcementId))
-      )
+      prev.filter((item) => {
+        if (item.announcementId && purgedAnnIds.has(item.announcementId)) {
+          return false;
+        }
+        if (!item.isDeleted) return true;
+        if (activeRole === 'Super Admin') return false;
+        if (isAlertLockedBySuperAdmin(item)) return true;
+        return (
+          item.deletedBy !== activeProfileUserId &&
+          item.userId !== activeProfileUserId
+        );
+      })
     );
     setDeliveries((prev) =>
-      prev.filter((d) => !trashedAnnIds.has(d.announcementId))
+      prev.filter((d) => !purgedAnnIds.has(d.announcementId))
     );
     setActivityFeed((prev) =>
-      prev.filter((entry) => !trashedAnnIds.has(entry.announcementId))
+      prev.filter((entry) => !purgedAnnIds.has(entry.announcementId))
     );
 
     if (isSupabaseConfigured) {
@@ -2139,7 +2243,11 @@ export default function App() {
       broadcastWorkspaceSync('retention');
     }
 
-    showToast('Notification Trash permanently emptied across all users.');
+    showToast(
+      activeRole === 'Super Admin'
+        ? 'Notification Trash permanently emptied across all users.'
+        : 'Your trashed notifications were permanently deleted across all recipients.'
+    );
     return null;
   };
 
@@ -4969,6 +5077,8 @@ export default function App() {
       if (
         alert.isDeleted ||
         alert.deletedBySuperAdmin ||
+        alert.deletedByRole === 'Super Admin' ||
+        alert.deletedByRole === 'Organizer' ||
         alert.isArchived ||
         alert.isRead
       ) {
@@ -5412,6 +5522,8 @@ export default function App() {
       if (
         alert.isDeleted ||
         alert.deletedBySuperAdmin ||
+        alert.deletedByRole === 'Super Admin' ||
+        alert.deletedByRole === 'Organizer' ||
         alert.isArchived ||
         alert.isRead
       ) {
@@ -5520,12 +5632,20 @@ export default function App() {
 
   const isAnnouncementLockedBySuperAdmin = (ann: Announcement): boolean => {
     if (activeRole === 'Super Admin') return false;
-    if (ann.trashedByRole === 'Super Admin') return true;
+    if (ann.trashedByRole === 'Super Admin' || ann.senderRole === 'Super Admin') {
+      return true;
+    }
     if (ann.trashedById) {
       const deleter = profileState.profiles.find(
         (p) => p.userId === ann.trashedById
       );
       if (deleter?.role === 'Super Admin') return true;
+    }
+    if (ann.senderId) {
+      const author = profileState.profiles.find(
+        (p) => p.userId === ann.senderId
+      );
+      if (author?.role === 'Super Admin') return true;
     }
     return false;
   };
@@ -6871,18 +6991,18 @@ export default function App() {
   const toastBanner = toastMessage ? (
     <div
       role="status"
-      className="toast-enter fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-xl border border-emerald-800 bg-[#042419] dark:bg-[#06291D] dark:border-emerald-700/70 px-4 py-2.5 text-xs font-medium text-white shadow-xl whitespace-nowrap"
+      className="toast-enter fixed bottom-5 left-1/2 z-50 flex w-max max-w-[calc(100vw-2rem)] sm:max-w-xl -translate-x-1/2 items-start sm:items-center gap-2.5 rounded-xl border border-emerald-800 bg-[#042419] dark:bg-[#06291D] dark:border-emerald-700/70 px-4 py-2.5 text-xs font-medium text-white shadow-xl"
     >
       <CheckCircle2
-        className="h-4 w-4 text-emerald-400 shrink-0"
+        className="mt-0.5 sm:mt-0 h-4 w-4 text-emerald-400 shrink-0"
         aria-hidden="true"
       />
-      <span>{toastMessage}</span>
+      <span className="min-w-0 flex-1 break-words leading-relaxed">{toastMessage}</span>
       <button
         type="button"
         onClick={() => setToastMessage(null)}
         aria-label="Dismiss notification"
-        className="ml-1 text-emerald-200/70 hover:text-white"
+        className="ml-1 shrink-0 text-emerald-200/70 hover:text-white"
       >
         <X className="h-3.5 w-3.5" />
       </button>
@@ -7564,13 +7684,19 @@ export default function App() {
                         handleRestorePersonalNotification
                       }
                       onPermanentDeletePersonalNotification={
-                        activeRole === 'Super Admin'
+                        canAccessOrganizerWorkspace(
+                          activeRole,
+                          activeProfile.approvalStatus
+                        )
                           ? (notificationId) =>
                               handleGlobalDeleteNotification(notificationId, true)
                           : undefined
                       }
                       onEmptyNotificationTrash={
-                        activeRole === 'Super Admin'
+                        canAccessOrganizerWorkspace(
+                          activeRole,
+                          activeProfile.approvalStatus
+                        )
                           ? handleEmptyNotificationTrash
                           : undefined
                       }
@@ -7748,9 +7874,24 @@ export default function App() {
               ) : (
                 <UserInboxPage
                   activeRole={inboxRole}
+                  managementRole={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? activeRole
+                      : undefined
+                  }
                   approvalStatus={activeProfile.approvalStatus ?? 'Approved'}
                   activeUser={inboxUser}
-                  announcements={activeAnnouncements}
+                  announcements={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? announcements
+                      : activeAnnouncements
+                  }
                   rooms={rooms}
                   initialSelectedNoticeId={inboxTargetNoticeId}
                   preferences={
@@ -7777,17 +7918,36 @@ export default function App() {
                   trashedAnnouncementIds={announcements
                     .filter((a) => Boolean(a.trashedAt))
                     .map((a) => a.id)}
-                  staffNotifications={staffNotificationAlerts.filter(
-                    (alert) =>
-                      alert.userId === inboxUser.id &&
-                      !alert.deletedBySuperAdmin &&
-                      (!alert.announcementId ||
-                        !announcements.some(
-                          (ann) =>
-                            ann.id === alert.announcementId &&
-                            Boolean(ann.trashedAt)
-                        ))
-                  )}
+                  staffNotifications={staffNotificationAlerts.filter((alert) => {
+                    if (alert.userId !== inboxUser.id) return false;
+                    if (
+                      activeRole !== 'Super Admin' &&
+                      (alert.deletedBySuperAdmin ||
+                        alert.deletedByRole === 'Super Admin')
+                    ) {
+                      return false;
+                    }
+                    if (
+                      !canAccessOrganizerWorkspace(
+                        activeRole,
+                        activeProfile.approvalStatus
+                      ) &&
+                      alert.deletedByRole === 'Organizer'
+                    ) {
+                      return false;
+                    }
+                    if (
+                      alert.announcementId &&
+                      announcements.some(
+                        (ann) =>
+                          ann.id === alert.announcementId &&
+                          Boolean(ann.trashedAt)
+                      )
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  })}
                   notificationRetentionDays={
                     retentionPolicies.find((p) => p.scope === 'notifications')
                       ?.retentionDays ?? 30
@@ -7867,6 +8027,54 @@ export default function App() {
                     )
                   }
                   onTrackClick={handleTrackClick}
+                  onGlobalDeleteAnnouncement={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handleDeleteAnnouncement
+                      : undefined
+                  }
+                  onGlobalRestoreAnnouncement={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handleRestoreAnnouncement
+                      : undefined
+                  }
+                  onGlobalPermanentDeleteAnnouncement={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handlePermanentDeleteAnnouncement
+                      : undefined
+                  }
+                  onGlobalDeleteNotification={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handleGlobalDeleteNotification
+                      : undefined
+                  }
+                  onGlobalRestoreNotification={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handleGlobalRestoreNotification
+                      : undefined
+                  }
+                  onEmptyNotificationTrash={
+                    canAccessOrganizerWorkspace(
+                      activeRole,
+                      activeProfile.approvalStatus
+                    )
+                      ? handleEmptyNotificationTrash
+                      : undefined
+                  }
                 />
               )}
             </div>

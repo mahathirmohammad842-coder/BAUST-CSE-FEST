@@ -121,7 +121,8 @@ export function AnnouncementsPage({
   }, [rooms]);
 
   const isLockedBySuperAdmin = (ann: Announcement) =>
-    activeRole !== 'Super Admin' && ann.trashedByRole === 'Super Admin';
+    activeRole !== 'Super Admin' &&
+    (ann.trashedByRole === 'Super Admin' || ann.senderRole === 'Super Admin');
 
   const canDeleteNotice = (ann: Announcement) => {
     if (isLockedBySuperAdmin(ann)) return false;
