@@ -600,6 +600,7 @@ export interface Announcement {
   trashedAt?: string;
   trashedBy?: string;
   trashedById?: string;
+  trashedByRole?: string;
 }
 
 export interface UserPreferenceMatrix {
@@ -768,6 +769,9 @@ export interface StaffNotificationAlert {
   archivedAt?: string | null;
   isDeleted?: boolean;
   deletedAt?: string | null;
+  deletedBySuperAdmin?: boolean;
+  deletedBy?: string | null;
+  deletedByName?: string;
   createdAt: string;
 }
 

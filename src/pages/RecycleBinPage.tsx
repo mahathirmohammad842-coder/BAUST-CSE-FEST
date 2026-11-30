@@ -61,6 +61,10 @@ interface RecycleBinPageProps {
   onPermanentDeleteAnnouncement: (id: string) => void;
   onEmptyAnnouncementTrash: () => void;
   onRestorePersonalNotification?: (id: string) => Promise<void> | void;
+  onPermanentDeletePersonalNotification?: (
+    id: string
+  ) => Promise<string | null> | void;
+  onEmptyNotificationTrash?: () => Promise<string | null> | void;
   onTrashRejectedUser: (userId: string) => Promise<string | null>;
   onRestoreTrashedRejectedUser: (userId: string) => Promise<string | null>;
   onBulkTrashRejectedUsers?: (userIds: string[]) => Promise<string | null>;
@@ -115,6 +119,8 @@ export function RecycleBinPage({
   onPermanentDeleteAnnouncement,
   onEmptyAnnouncementTrash,
   onRestorePersonalNotification,
+  onPermanentDeletePersonalNotification,
+  onEmptyNotificationTrash,
   onTrashRejectedUser,
   onRestoreTrashedRejectedUser,
   onBulkTrashRejectedUsers,
@@ -147,6 +153,10 @@ export function RecycleBinPage({
   const [noticePermanentTarget, setNoticePermanentTarget] =
     useState<Announcement | null>(null);
   const [emptyNoticeTrashOpen, setEmptyNoticeTrashOpen] = useState(false);
+  const [personalNotifPermanentTarget, setPersonalNotifPermanentTarget] =
+    useState<StaffNotificationAlert | null>(null);
+  const [emptyPersonalNotifTrashOpen, setEmptyPersonalNotifTrashOpen] =
+    useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -167,14 +177,29 @@ export function RecycleBinPage({
     return map;
   }, [retentionPolicies]);
 
-  const trashedPersonalNotifications = useMemo(
-    () => personalNotifications.filter((item) => Boolean(item.isDeleted)),
-    [personalNotifications]
-  );
-
   const trashedNotices = useMemo(
     () => announcements.filter((item) => Boolean(item.trashedAt)),
     [announcements]
+  );
+
+  const trashedPersonalNotifications = useMemo(() => {
+    const trashedNoticeIdSet = new Set(trashedNotices.map((n) => n.id));
+    return personalNotifications.filter((item) => {
+      if (!item.isDeleted) return false;
+      if (!isSuperAdmin && item.deletedBySuperAdmin) return false;
+      if (item.announcementId && trashedNoticeIdSet.has(item.announcementId)) {
+        return false;
+      }
+      return true;
+    });
+  }, [isSuperAdmin, personalNotifications, trashedNotices]);
+
+  const purgableNoticeCount = useMemo(
+    () =>
+      trashedNotices.filter(
+        (n) => isSuperAdmin || n.trashedByRole !== 'Super Admin'
+      ).length,
+    [isSuperAdmin, trashedNotices]
   );
 
   const trashedRejectedCount = useMemo(
@@ -507,11 +532,11 @@ export function RecycleBinPage({
                   className="h-9 rounded-lg border border-emerald-200 bg-white pl-8 pr-3 text-xs text-emerald-950 outline-none focus:border-emerald-600 dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50"
                 />
               </label>
-              {trashedNotices.length > 0 && (
+              {purgableNoticeCount > 0 && (
                 <button
                   type="button"
                   onClick={() => setEmptyNoticeTrashOpen(true)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40 whitespace-nowrap"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Empty Notice Trash
@@ -577,7 +602,7 @@ export function RecycleBinPage({
                           {countdown.label}
                         </td>
                         <td className="px-4 py-3.5">
-                          <div className="flex justify-end gap-1.5">
+                          <div className="flex justify-end gap-1.5 whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => onInspectAnnouncement(notice.id)}
@@ -586,22 +611,31 @@ export function RecycleBinPage({
                               <Eye className="h-3.5 w-3.5" />
                               Inspect
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => onRestoreAnnouncement(notice.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-600"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              Restore
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setNoticePermanentTarget(notice)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Delete Forever
-                            </button>
+                            {!isSuperAdmin &&
+                            notice.trashedByRole === 'Super Admin' ? (
+                              <span className="inline-flex items-center rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                                Super Admin Only
+                              </span>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onRestoreAnnouncement(notice.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-600"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  Restore
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setNoticePermanentTarget(notice)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Delete Forever
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -614,14 +648,26 @@ export function RecycleBinPage({
 
           {trashedPersonalNotifications.length > 0 && (
             <div className="border-t border-emerald-100 dark:border-emerald-800/60">
-              <div className="bg-emerald-50/50 px-4 py-3 dark:bg-emerald-950/30">
-                <h3 className="font-display text-xs font-bold text-emerald-950 dark:text-emerald-50">
-                  Deleted Personal Notifications ({trashedPersonalNotifications.length})
-                </h3>
-                <p className="mt-0.5 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
-                  Soft-deleted user notifications automatically retained for{' '}
-                  {formatRetentionPeriodLabel(retentionDaysByScope.notifications)}.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50/50 px-4 py-3 dark:bg-emerald-950/30">
+                <div>
+                  <h3 className="font-display text-xs font-bold text-emerald-950 dark:text-emerald-50">
+                    Deleted Personal Notifications ({trashedPersonalNotifications.length})
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-emerald-900/60 dark:text-emerald-300/65">
+                    Soft-deleted user notifications automatically retained for{' '}
+                    {formatRetentionPeriodLabel(retentionDaysByScope.notifications)}.
+                  </p>
+                </div>
+                {isSuperAdmin && onEmptyNotificationTrash && (
+                  <button
+                    type="button"
+                    onClick={() => setEmptyPersonalNotifTrashOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-2.5 py-1.5 text-[11px] font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Empty Notification Trash
+                  </button>
+                )}
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[780px] text-left">
@@ -631,7 +677,7 @@ export function RecycleBinPage({
                       <th className="px-4 py-2.5">Category</th>
                       <th className="px-4 py-2.5">Deleted At</th>
                       <th className="px-4 py-2.5">Retention</th>
-                      <th className="px-4 py-2.5 text-right">Action</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-emerald-100 dark:divide-emerald-900/50">
@@ -665,16 +711,35 @@ export function RecycleBinPage({
                             {countdown.label}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            {onRestorePersonalNotification && (
-                              <button
-                                type="button"
-                                onClick={() => void onRestorePersonalNotification(item.id)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                Restore
-                              </button>
-                            )}
+                            <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
+                              {onRestorePersonalNotification && (
+                                <button
+                                  type="button"
+                                  disabled={busyId === item.id}
+                                  onClick={() =>
+                                    void onRestorePersonalNotification(item.id)
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  Restore
+                                </button>
+                              )}
+                              {isSuperAdmin &&
+                                onPermanentDeletePersonalNotification && (
+                                  <button
+                                    type="button"
+                                    disabled={busyId === item.id}
+                                    onClick={() =>
+                                      setPersonalNotifPermanentTarget(item)
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/40"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    Delete Forever
+                                  </button>
+                                )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1449,6 +1514,100 @@ export function RecycleBinPage({
       >
         <p className="text-xs leading-relaxed text-emerald-900/80 dark:text-emerald-200/80">
           All announcements currently in Notice Trash will be permanently erased.
+        </p>
+      </Modal>
+
+      {/* Personal Notification Permanent Delete Modal */}
+      <Modal
+        open={personalNotifPermanentTarget !== null}
+        onClose={() => setPersonalNotifPermanentTarget(null)}
+        title="Permanently Delete Notification?"
+        subtitle={personalNotifPermanentTarget?.title}
+        dangerHeader
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setPersonalNotifPermanentTarget(null)}
+              className="rounded-lg border border-emerald-200 px-3.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!personalNotifPermanentTarget || busyId === personalNotifPermanentTarget.id}
+              onClick={async () => {
+                if (!personalNotifPermanentTarget || !onPermanentDeletePersonalNotification) return;
+                setBusyId(personalNotifPermanentTarget.id);
+                try {
+                  const err = await onPermanentDeletePersonalNotification(
+                    personalNotifPermanentTarget.id
+                  );
+                  if (err) {
+                    onNotify?.(err);
+                  } else {
+                    setPersonalNotifPermanentTarget(null);
+                  }
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+              className="rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              Delete Forever
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-emerald-900/80 dark:text-emerald-200/80">
+          This notification and its recipient record will be permanently removed across all users and cannot be restored.
+        </p>
+      </Modal>
+
+      {/* Empty Personal Notification Trash Modal */}
+      <Modal
+        open={emptyPersonalNotifTrashOpen}
+        onClose={() => setEmptyPersonalNotifTrashOpen(false)}
+        title="Empty Notification Trash Globally?"
+        subtitle={`Permanently purge ${trashedPersonalNotifications.length} notification(s) and all trashed notices.`}
+        dangerHeader
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEmptyPersonalNotifTrashOpen(false)}
+              className="rounded-lg border border-emerald-200 px-3.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busyId === '__empty-notif-trash__'}
+              onClick={async () => {
+                if (!onEmptyNotificationTrash) return;
+                setBusyId('__empty-notif-trash__');
+                try {
+                  const err = await onEmptyNotificationTrash();
+                  if (err) {
+                    onNotify?.(err);
+                  } else {
+                    setEmptyPersonalNotifTrashOpen(false);
+                  }
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+              className="rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              Empty Notification Trash
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-emerald-900/80 dark:text-emerald-200/80">
+          All trashed notifications and announcements will be permanently deleted for all users with an audit record.
         </p>
       </Modal>
     </div>

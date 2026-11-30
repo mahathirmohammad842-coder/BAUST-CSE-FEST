@@ -167,6 +167,20 @@ interface UserInboxPageProps {
     attachmentId?: string,
     attachmentAction?: 'view' | 'download'
   ) => void;
+  trashedAnnouncementIds?: string[];
+  onGlobalDeleteAnnouncement?: (id: string) => Promise<string | null> | void;
+  onGlobalRestoreAnnouncement?: (id: string) => Promise<string | null> | void;
+  onGlobalPermanentDeleteAnnouncement?: (
+    id: string
+  ) => Promise<string | null> | void;
+  onGlobalDeleteNotification?: (
+    notificationId: string,
+    permanent?: boolean
+  ) => Promise<string | null> | void;
+  onGlobalRestoreNotification?: (
+    notificationId: string
+  ) => Promise<string | null> | void;
+  onEmptyNotificationTrash?: () => Promise<string | null> | void;
 }
 
 type UnifiedCategoryFilter = 'All' | EnterpriseNotificationCategory;
@@ -196,6 +210,8 @@ interface UnifiedNotificationItem {
   stateKey: string;
   metadata?: { label: string; value: string }[];
   actionRouteHint?: string;
+  globallyTrashed?: boolean;
+  deletedByLabel?: string;
 }
 
 const ALL_CATEGORIES: {
@@ -370,8 +386,19 @@ export function UserInboxPage({
   onRecordNotificationView,
   onRecordNotificationReadTime,
   onTrackClick,
+  trashedAnnouncementIds = [],
+  onGlobalDeleteAnnouncement,
+  onGlobalRestoreAnnouncement,
+  onGlobalPermanentDeleteAnnouncement,
+  onGlobalDeleteNotification,
+  onGlobalRestoreNotification,
+  onEmptyNotificationTrash,
 }: UserInboxPageProps) {
   const isSuperAdmin = activeRole === 'Super Admin';
+  const canGlobalManage = Boolean(
+    isSuperAdmin &&
+      (onGlobalDeleteAnnouncement || onGlobalDeleteNotification)
+  );
 
   // Filters & Navigation State
   const [selectedCategory, setSelectedCategory] =
@@ -429,6 +456,18 @@ export function UserInboxPage({
   >({});
   const [quickSubmitting, setQuickSubmitting] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
+  const [pendingTrashConfirm, setPendingTrashConfirm] = useState<
+    | { mode: 'single'; item: UnifiedNotificationItem }
+    | { mode: 'bulk'; items: UnifiedNotificationItem[] }
+    | null
+  >(null);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<
+    | { mode: 'single'; item: UnifiedNotificationItem }
+    | { mode: 'bulk'; items: UnifiedNotificationItem[] }
+    | null
+  >(null);
+  const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
+  const [trashActionBusy, setTrashActionBusy] = useState(false);
 
   const flashFeedback = (message: string) => {
     setFeedback(message);
@@ -496,10 +535,17 @@ export function UserInboxPage({
   const unifiedItems = useMemo<UnifiedNotificationItem[]>(() => {
     const items: UnifiedNotificationItem[] = [];
     const seenAnnouncementIds = new Set<string>();
-
-    // 1. Delivered announcements visible to active role (Super Admin sees all delivered)
+    const globalTrashedSet = new Set<string>(trashedAnnouncementIds);
     for (const notice of announcements) {
-      if (notice.trashedAt) continue;
+      if (notice.trashedAt) {
+        globalTrashedSet.add(notice.id);
+      }
+    }
+
+    // 1. Delivered announcements visible to active role (Super Admin Center also surfaces globally trashed delivered notices in Trash)
+    for (const notice of announcements) {
+      const isGloballyTrashed = Boolean(notice.trashedAt);
+      if (isGloballyTrashed && !canGlobalManage) continue;
       if (notice.status !== 'Delivered') continue;
       if (!isSuperAdmin && !isAnnouncementVisibleToRole(notice, activeRole)) {
         continue;
@@ -523,6 +569,9 @@ export function UserInboxPage({
           rawCategory === 'Security')
           ? 'Announcement'
           : rawCategory;
+      const deletedByLabel = notice.trashedBy
+        ? `${notice.trashedBy}${notice.trashedByRole ? ` (${notice.trashedByRole})` : ''}`
+        : notice.trashedByRole || undefined;
       items.push({
         id: notice.id,
         sourceKind: 'announcement',
@@ -536,20 +585,25 @@ export function UserInboxPage({
         channel: notice.channels.join(', ') || 'In-App',
         createdAt,
         isRead,
-        isArchived: state.archived,
-        archivedAt: state.archivedAt,
-        isDeleted: state.deleted,
-        deletedAt: state.deletedAt,
+        isArchived: isGloballyTrashed ? false : state.archived,
+        archivedAt: isGloballyTrashed ? null : state.archivedAt,
+        isDeleted: isGloballyTrashed || state.deleted,
+        deletedAt: notice.trashedAt ?? state.deletedAt,
         isStarred: state.starred,
         isSaved: state.saved,
-        isPinned: state.pinned,
+        isPinned: isGloballyTrashed ? false : state.pinned,
         announcement: notice,
         stateKey: notice.id,
+        globallyTrashed: isGloballyTrashed,
+        deletedByLabel,
         metadata: [
           { label: 'Notice Type', value: notice.type },
           { label: 'Department / Scope', value: notice.category || 'General' },
           ...(notice.targeting.rooms.length > 0
             ? [{ label: 'Venue / Room', value: notice.targeting.rooms.join(', ') }]
+            : []),
+          ...(isGloballyTrashed && deletedByLabel
+            ? [{ label: 'Deleted Globally By', value: deletedByLabel }]
             : []),
         ],
       });
@@ -558,14 +612,10 @@ export function UserInboxPage({
     // 2. Cloud `public.notifications` rows addressed to the active user
     for (const alert of staffNotifications) {
       if (alert.userId !== activeUser.id) continue;
-      // Avoid duplicate if tied directly to an already-rendered delivered announcement unless archived/deleted differs or Super Admin inspects
-      if (
-        alert.announcementId &&
-        seenAnnouncementIds.has(alert.announcementId) &&
-        !alert.isDeleted &&
-        !alert.isArchived
-      ) {
-        continue;
+      if (alert.deletedBySuperAdmin && !canGlobalManage) continue;
+      if (alert.announcementId) {
+        if (globalTrashedSet.has(alert.announcementId)) continue;
+        if (seenAnnouncementIds.has(alert.announcementId)) continue;
       }
       const itemId = `cloud-alert:${alert.id}`;
       const rawAlertCategory = normalizeCloudAlertCategory(
@@ -581,6 +631,11 @@ export function UserInboxPage({
           rawAlertCategory === 'Security')
           ? 'Announcement'
           : rawAlertCategory;
+      const alertDeletedBy = alert.deletedByName
+        ? `${alert.deletedByName}${alert.deletedBySuperAdmin ? ' (Super Admin)' : ''}`
+        : alert.deletedBySuperAdmin
+          ? 'Super Admin'
+          : undefined;
       items.push({
         id: itemId,
         sourceKind: 'cloud-alert',
@@ -602,10 +657,15 @@ export function UserInboxPage({
         isPinned: false,
         cloudAlert: alert,
         stateKey: itemId,
+        globallyTrashed: Boolean(alert.deletedBySuperAdmin),
+        deletedByLabel: alertDeletedBy,
         metadata: [
           { label: 'Channel', value: alert.channel || 'In-App' },
           ...(isSuperAdmin
             ? [{ label: 'Recipient ID', value: alert.userId }]
+            : []),
+          ...(alert.isDeleted && alertDeletedBy
+            ? [{ label: 'Deleted Globally By', value: alertDeletedBy }]
             : []),
         ],
       });
@@ -852,12 +912,14 @@ export function UserInboxPage({
     activeUser.id,
     announcements,
     approvalLogs,
+    canGlobalManage,
     incidentReports,
     isSuperAdmin,
     messageThreads,
     notificationStates,
     roleChangeLogs,
     staffNotifications,
+    trashedAnnouncementIds,
   ]);
 
   // Filter counts for header & left category rail
@@ -1035,41 +1097,129 @@ export function UserInboxPage({
     );
   };
 
+  const isGloballyManagedItem = (item: UnifiedNotificationItem) =>
+    canGlobalManage &&
+    (item.sourceKind === 'announcement' || item.sourceKind === 'cloud-alert');
+
+  const executeSingleTrashMutation = async (
+    item: UnifiedNotificationItem,
+    nextDeleted: boolean,
+    permanent = false
+  ) => {
+    setTrashActionBusy(true);
+    try {
+      if (canGlobalManage && item.sourceKind === 'announcement' && item.announcement) {
+        if (permanent) {
+          const err = await onGlobalPermanentDeleteAnnouncement?.(
+            item.announcement.id
+          );
+          if (typeof err === 'string' && err) {
+            flashFeedback(err);
+            return;
+          }
+          flashFeedback('Notification permanently purged for all users.');
+          return;
+        }
+        if (nextDeleted) {
+          const err = await onGlobalDeleteAnnouncement?.(item.announcement.id);
+          if (typeof err === 'string' && err) {
+            flashFeedback(err);
+            return;
+          }
+          flashFeedback(
+            'Notification moved to Recycle Bin and removed for all users.'
+          );
+          return;
+        }
+        if (item.announcement.trashedAt) {
+          const err = await onGlobalRestoreAnnouncement?.(item.announcement.id);
+          if (typeof err === 'string' && err) {
+            flashFeedback(err);
+            return;
+          }
+          flashFeedback('Notification restored for all users.');
+          return;
+        }
+      }
+
+      if (canGlobalManage && item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+        if (permanent || nextDeleted) {
+          const err = await onGlobalDeleteNotification?.(
+            item.cloudAlert.id,
+            permanent
+          );
+          if (typeof err === 'string' && err) {
+            flashFeedback(err);
+            return;
+          }
+          flashFeedback(
+            permanent
+              ? 'Notification permanently deleted for all users.'
+              : 'Notification moved to Trash and removed for all users.'
+          );
+          return;
+        }
+        const err = await onGlobalRestoreNotification?.(item.cloudAlert.id);
+        if (typeof err === 'string' && err) {
+          flashFeedback(err);
+          return;
+        }
+        flashFeedback('Notification restored for all users.');
+        return;
+      }
+
+      if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+          isDeleted: nextDeleted,
+        });
+        flashFeedback(
+          nextDeleted
+            ? 'Notification moved to Trash.'
+            : 'Notification restored to Notification Center.'
+        );
+        return;
+      }
+
+      onUpdateNotificationAction(
+        item.stateKey,
+        {
+          deleted: nextDeleted,
+          deletedAt: nextDeleted ? new Date().toISOString() : null,
+          archived: false,
+        },
+        nextDeleted ? 'deleted' : 'restored'
+      );
+      flashFeedback(
+        nextDeleted
+          ? 'Notification moved to Trash.'
+          : 'Notification restored from Trash.'
+      );
+    } finally {
+      setTrashActionBusy(false);
+    }
+  };
+
   const handleItemTrashToggle = async (
     item: UnifiedNotificationItem,
     nextDeleted: boolean
   ) => {
-    if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
-      await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
-        isDeleted: nextDeleted,
-      });
-      flashFeedback(
-        nextDeleted
-          ? 'Notification moved to Trash.'
-          : 'Notification restored to Notification Center.'
-      );
+    if (nextDeleted && isGloballyManagedItem(item)) {
+      setPendingTrashConfirm({ mode: 'single', item });
       return;
     }
-    onUpdateNotificationAction(
-      item.stateKey,
-      {
-        deleted: nextDeleted,
-        deletedAt: nextDeleted ? new Date().toISOString() : null,
-        archived: false,
-      },
-      nextDeleted ? 'deleted' : 'restored'
-    );
-    flashFeedback(
-      nextDeleted
-        ? 'Notification moved to Trash.'
-        : 'Notification restored from Trash.'
-    );
+    await executeSingleTrashMutation(item, nextDeleted, false);
   };
 
   const handleMarkAllVisibleRead = async () => {
     onMarkAllRead(activeRole);
     const unreadEventIds = unifiedItems
-      .filter((i) => !i.isDeleted && !i.isArchived && !i.isRead && i.sourceKind === 'event-feed')
+      .filter(
+        (i) =>
+          !i.isDeleted &&
+          !i.isArchived &&
+          !i.isRead &&
+          i.sourceKind === 'event-feed'
+      )
       .map((i) => i.stateKey);
     if (unreadEventIds.length > 0) {
       onBulkUpdateNotifications(unreadEventIds, { read: true }, 'read');
@@ -1077,39 +1227,133 @@ export function UserInboxPage({
     flashFeedback('All notifications marked as read.');
   };
 
+  const executeBulkTrashOrPurge = async (
+    targets: UnifiedNotificationItem[],
+    mode: 'delete' | 'permanent' | 'restore'
+  ) => {
+    setTrashActionBusy(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const globalItems = targets.filter((t) => isGloballyManagedItem(t));
+      const localItems = targets.filter((t) => !isGloballyManagedItem(t));
+
+      for (const item of globalItems) {
+        if (item.sourceKind === 'announcement' && item.announcement) {
+          if (mode === 'permanent') {
+            await onGlobalPermanentDeleteAnnouncement?.(item.announcement.id);
+          } else if (mode === 'delete') {
+            await onGlobalDeleteAnnouncement?.(item.announcement.id);
+          } else if (item.announcement.trashedAt) {
+            await onGlobalRestoreAnnouncement?.(item.announcement.id);
+          } else {
+            onUpdateNotificationAction(
+              item.stateKey,
+              { deleted: false, deletedAt: null, archived: false },
+              'restored'
+            );
+          }
+        } else if (item.sourceKind === 'cloud-alert' && item.cloudAlert) {
+          if (mode === 'permanent' || mode === 'delete') {
+            await onGlobalDeleteNotification?.(
+              item.cloudAlert.id,
+              mode === 'permanent'
+            );
+          } else {
+            await onGlobalRestoreNotification?.(item.cloudAlert.id);
+          }
+        }
+      }
+
+      const localEventKeys = localItems
+        .filter((t) => t.sourceKind !== 'cloud-alert')
+        .map((t) => t.stateKey);
+      if (localEventKeys.length > 0) {
+        if (mode === 'delete' || mode === 'permanent') {
+          onBulkUpdateNotifications(
+            localEventKeys,
+            { deleted: true, deletedAt: nowIso, archived: false },
+            'deleted'
+          );
+        } else if (mode === 'restore') {
+          onBulkUpdateNotifications(
+            localEventKeys,
+            { deleted: false, deletedAt: null, archived: false },
+            'restored'
+          );
+        }
+      }
+
+      for (const item of localItems.filter(
+        (t) => t.sourceKind === 'cloud-alert' && t.cloudAlert
+      )) {
+        if (!item.cloudAlert) continue;
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+          isDeleted: mode === 'delete' || mode === 'permanent',
+          isArchived: false,
+        });
+      }
+
+      setSelectedIds([]);
+      flashFeedback(
+        mode === 'permanent'
+          ? `Permanently purged ${targets.length} selected item${targets.length === 1 ? '' : 's'}.`
+          : mode === 'delete'
+            ? `Moved ${targets.length} notification${targets.length === 1 ? '' : 's'} to Trash.`
+            : `Restored ${targets.length} notification${targets.length === 1 ? '' : 's'}.`
+      );
+    } finally {
+      setTrashActionBusy(false);
+    }
+  };
+
   const handleBulkAction = async (
-    actionType: 'read' | 'unread' | 'archive' | 'delete' | 'restore'
+    actionType: 'read' | 'unread' | 'archive' | 'delete' | 'restore' | 'permanent'
   ) => {
     if (selectedIds.length === 0) return;
     const targets = unifiedItems.filter((item) => selectedIds.includes(item.id));
+    if (targets.length === 0) return;
+
+    if (
+      actionType === 'delete' &&
+      canGlobalManage &&
+      targets.some((t) => isGloballyManagedItem(t))
+    ) {
+      setPendingTrashConfirm({ mode: 'bulk', items: targets });
+      return;
+    }
+
+    if (actionType === 'permanent') {
+      setPermanentDeleteTarget({ mode: 'bulk', items: targets });
+      return;
+    }
+
+    if (actionType === 'delete' || actionType === 'restore') {
+      await executeBulkTrashOrPurge(targets, actionType);
+      return;
+    }
+
     const announcementOrEventKeys = targets
       .filter((t) => t.sourceKind !== 'cloud-alert')
       .map((t) => t.stateKey);
-    const cloudAlerts = targets.filter((t) => t.sourceKind === 'cloud-alert' && t.cloudAlert);
+    const cloudAlerts = targets.filter(
+      (t) => t.sourceKind === 'cloud-alert' && t.cloudAlert
+    );
 
     const nowIso = new Date().toISOString();
     if (announcementOrEventKeys.length > 0) {
       if (actionType === 'read') {
         onBulkUpdateNotifications(announcementOrEventKeys, { read: true }, 'read');
       } else if (actionType === 'unread') {
-        onBulkUpdateNotifications(announcementOrEventKeys, { read: false }, 'unread');
+        onBulkUpdateNotifications(
+          announcementOrEventKeys,
+          { read: false },
+          'unread'
+        );
       } else if (actionType === 'archive') {
         onBulkUpdateNotifications(
           announcementOrEventKeys,
           { archived: true, archivedAt: nowIso },
           'archived'
-        );
-      } else if (actionType === 'delete') {
-        onBulkUpdateNotifications(
-          announcementOrEventKeys,
-          { deleted: true, deletedAt: nowIso, archived: false },
-          'deleted'
-        );
-      } else if (actionType === 'restore') {
-        onBulkUpdateNotifications(
-          announcementOrEventKeys,
-          { deleted: false, deletedAt: null, archived: false },
-          'restored'
         );
       }
     }
@@ -1117,23 +1361,24 @@ export function UserInboxPage({
     for (const item of cloudAlerts) {
       if (!item.cloudAlert) continue;
       if (actionType === 'read') {
-        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isRead: true });
-      } else if (actionType === 'unread') {
-        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isRead: false });
-      } else if (actionType === 'archive') {
-        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isArchived: true });
-      } else if (actionType === 'delete') {
-        await onUpdateStaffNotificationState?.(item.cloudAlert.id, { isDeleted: true });
-      } else if (actionType === 'restore') {
         await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
-          isDeleted: false,
-          isArchived: false,
+          isRead: true,
+        });
+      } else if (actionType === 'unread') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+          isRead: false,
+        });
+      } else if (actionType === 'archive') {
+        await onUpdateStaffNotificationState?.(item.cloudAlert.id, {
+          isArchived: true,
         });
       }
     }
 
     setSelectedIds([]);
-    flashFeedback(`Updated ${targets.length} selected notification${targets.length === 1 ? '' : 's'}.`);
+    flashFeedback(
+      `Updated ${targets.length} selected notification${targets.length === 1 ? '' : 's'}.`
+    );
   };
 
   const handleAttachmentDownload = (
@@ -1511,17 +1756,31 @@ export function UserInboxPage({
                 </span>
               </label>
 
-              {selectedIds.length > 0 && (
+              {selectedIds.length > 0 ? (
                 <div className="flex items-center gap-1">
                   {activeFilter === 'Trash' ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleBulkAction('restore')}
-                      className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-200"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Restore
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={trashActionBusy}
+                        onClick={() => void handleBulkAction('restore')}
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-200"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Restore
+                      </button>
+                      {canGlobalManage && (
+                        <button
+                          type="button"
+                          disabled={trashActionBusy}
+                          onClick={() => void handleBulkAction('permanent')}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Delete Forever
+                        </button>
+                      )}
+                    </>
                   ) : (
                     <>
                       <button
@@ -1542,15 +1801,35 @@ export function UserInboxPage({
                       </button>
                       <button
                         type="button"
+                        disabled={trashActionBusy}
                         onClick={() => void handleBulkAction('delete')}
-                        className="rounded border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300"
-                        title="Delete selected to Trash"
+                        className="rounded border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800/70 dark:text-red-300"
+                        title={
+                          canGlobalManage
+                            ? 'Delete selected globally for all users'
+                            : 'Delete selected to Trash'
+                        }
                       >
                         Delete
                       </button>
                     </>
                   )}
                 </div>
+              ) : (
+                activeFilter === 'Trash' &&
+                canGlobalManage &&
+                onEmptyNotificationTrash &&
+                filterCounts.Trash > 0 && (
+                  <button
+                    type="button"
+                    disabled={trashActionBusy}
+                    onClick={() => setEmptyTrashConfirmOpen(true)}
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Empty Trash
+                  </button>
+                )
               )}
             </div>
 
@@ -1743,23 +2022,46 @@ export function UserInboxPage({
                     )}
 
                     {selectedItem.isDeleted ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleItemTrashToggle(selectedItem, false)
-                        }
-                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        Restore
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={trashActionBusy}
+                          onClick={() =>
+                            void handleItemTrashToggle(selectedItem, false)
+                          }
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          {isGloballyManagedItem(selectedItem) &&
+                          selectedItem.globallyTrashed
+                            ? 'Restore Globally'
+                            : 'Restore'}
+                        </button>
+                        {isGloballyManagedItem(selectedItem) && (
+                          <button
+                            type="button"
+                            disabled={trashActionBusy}
+                            onClick={() =>
+                              setPermanentDeleteTarget({
+                                mode: 'single',
+                                item: selectedItem,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete Forever
+                          </button>
+                        )}
+                      </>
                     ) : (
                       <button
                         type="button"
+                        disabled={trashActionBusy}
                         onClick={() =>
                           void handleItemTrashToggle(selectedItem, true)
                         }
-                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:bg-[#041811] dark:text-red-300"
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800/70 dark:bg-[#041811] dark:text-red-300"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Delete
@@ -1838,28 +2140,53 @@ export function UserInboxPage({
                 {/* Reader Content */}
                 <div className="flex-1 space-y-5 overflow-y-auto p-5">
                   {selectedItem.isDeleted && (
-                    <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200">
+                      <div className="flex items-center gap-2 min-w-0">
                         <Clock className="h-4 w-4 shrink-0" />
                         <span>
-                          <strong>In Trash:</strong>{' '}
+                          <strong>
+                            {selectedItem.globallyTrashed
+                              ? 'Deleted Globally (Hidden for all users):'
+                              : 'In Trash:'}
+                          </strong>{' '}
                           {
                             computeRetentionCountdown(
                               selectedItem.deletedAt || selectedItem.createdAt,
                               notificationRetentionDays
                             ).label
                           }
+                          {selectedItem.deletedByLabel
+                            ? ` · By ${selectedItem.deletedByLabel}`
+                            : ''}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleItemTrashToggle(selectedItem, false)
-                        }
-                        className="shrink-0 rounded bg-amber-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
-                      >
-                        Restore Now
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={trashActionBusy}
+                          onClick={() =>
+                            void handleItemTrashToggle(selectedItem, false)
+                          }
+                          className="rounded bg-amber-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          Restore Now
+                        </button>
+                        {isGloballyManagedItem(selectedItem) && (
+                          <button
+                            type="button"
+                            disabled={trashActionBusy}
+                            onClick={() =>
+                              setPermanentDeleteTarget({
+                                mode: 'single',
+                                item: selectedItem,
+                              })
+                            }
+                            className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Delete Forever
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1902,13 +2229,16 @@ export function UserInboxPage({
 
                   {/* Metadata Summary Grid */}
                   {selectedItem.metadata && selectedItem.metadata.length > 0 && (
-                    <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs sm:grid-cols-3 dark:border-emerald-800/60 dark:bg-[#041811]">
+                    <div className="grid grid-cols-1 gap-x-5 gap-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs sm:grid-cols-3 dark:border-emerald-800/60 dark:bg-[#041811]">
                       {selectedItem.metadata.map((m) => (
-                        <div key={m.label} className="min-w-0">
+                        <div key={m.label} className="min-w-0 overflow-hidden">
                           <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-emerald-300/60">
                             {m.label}
                           </div>
-                          <div className="mt-0.5 break-words [overflow-wrap:anywhere] font-semibold text-slate-800 dark:text-emerald-100">
+                          <div
+                            title={m.value}
+                            className="mt-0.5 break-all font-semibold text-slate-800 dark:text-emerald-100"
+                          >
                             {m.value}
                           </div>
                         </div>
@@ -2934,6 +3264,177 @@ export function UserInboxPage({
               ))}
           </div>
         </div>
+      </Modal>
+
+      {/* Global Super Admin Delete Confirmation Modal */}
+      <Modal
+        open={pendingTrashConfirm !== null}
+        onClose={() => !trashActionBusy && setPendingTrashConfirm(null)}
+        title={
+          pendingTrashConfirm?.mode === 'bulk'
+            ? `Delete ${pendingTrashConfirm.items.length} Notifications Globally?`
+            : 'Delete Notification Globally?'
+        }
+        subtitle="Super Admin deletion removes notifications across all connected users immediately."
+        dangerHeader
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={() => setPendingTrashConfirm(null)}
+              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={async () => {
+                if (!pendingTrashConfirm) return;
+                const payload = pendingTrashConfirm;
+                if (payload.mode === 'single') {
+                  await executeSingleTrashMutation(payload.item, true, false);
+                } else {
+                  await executeBulkTrashOrPurge(payload.items, 'delete');
+                }
+                setPendingTrashConfirm(null);
+              }}
+              className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              {trashActionBusy ? 'Deleting…' : 'Move to Trash (All Users)'}
+            </button>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={async () => {
+                if (!pendingTrashConfirm) return;
+                const payload = pendingTrashConfirm;
+                if (payload.mode === 'single') {
+                  await executeSingleTrashMutation(payload.item, true, true);
+                } else {
+                  await executeBulkTrashOrPurge(payload.items, 'permanent');
+                }
+                setPendingTrashConfirm(null);
+              }}
+              className="rounded-lg bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              Delete Forever
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-2.5 text-xs text-slate-700 dark:text-emerald-100/85">
+          {pendingTrashConfirm?.mode === 'single' ? (
+            <p className="font-semibold text-slate-950 dark:text-emerald-50">
+              {pendingTrashConfirm.item.title}
+            </p>
+          ) : (
+            <p className="font-semibold text-slate-950 dark:text-emerald-50">
+              {pendingTrashConfirm?.items.length ?? 0} selected notification(s)
+            </p>
+          )}
+          <p className="leading-relaxed">
+            Deleting as Super Admin hides this notification from every Organizer and Participant inbox, dashboard unread counter, and alert queue in real time. Move to Trash retains it for recovery until retention expiry, or purge it permanently now.
+          </p>
+        </div>
+      </Modal>
+
+      {/* Permanent Delete Confirmation Modal */}
+      <Modal
+        open={permanentDeleteTarget !== null}
+        onClose={() => !trashActionBusy && setPermanentDeleteTarget(null)}
+        title="Permanently Delete Notification?"
+        subtitle="This permanently removes the notification, recipient copies, and delivery logs across all users."
+        dangerHeader
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={() => setPermanentDeleteTarget(null)}
+              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={async () => {
+                if (!permanentDeleteTarget) return;
+                const payload = permanentDeleteTarget;
+                if (payload.mode === 'single') {
+                  await executeSingleTrashMutation(payload.item, true, true);
+                } else {
+                  await executeBulkTrashOrPurge(payload.items, 'permanent');
+                }
+                setPermanentDeleteTarget(null);
+              }}
+              className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              {trashActionBusy ? 'Purging…' : 'Delete Forever'}
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-slate-700 dark:text-emerald-100/85">
+          {permanentDeleteTarget?.mode === 'single'
+            ? `"${permanentDeleteTarget.item.title}" will be permanently erased for all users and cannot be restored.`
+            : `${permanentDeleteTarget?.items.length ?? 0} selected notifications will be permanently erased for all users and cannot be restored.`}
+        </p>
+      </Modal>
+
+      {/* Empty Trash Confirmation Modal */}
+      <Modal
+        open={emptyTrashConfirmOpen}
+        onClose={() => !trashActionBusy && setEmptyTrashConfirmOpen(false)}
+        title="Empty Notification Trash Globally?"
+        subtitle="Permanently erase all trashed announcements and notifications across all recipients."
+        dangerHeader
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={() => setEmptyTrashConfirmOpen(false)}
+              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-emerald-800 dark:bg-[#061D15] dark:text-emerald-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={trashActionBusy}
+              onClick={async () => {
+                if (!onEmptyNotificationTrash) return;
+                setTrashActionBusy(true);
+                try {
+                  const err = await onEmptyNotificationTrash();
+                  if (typeof err === 'string' && err) {
+                    flashFeedback(err);
+                  } else {
+                    setEmptyTrashConfirmOpen(false);
+                    setSelectedIds([]);
+                    flashFeedback(
+                      'All trashed notifications permanently deleted across all users.'
+                    );
+                  }
+                } finally {
+                  setTrashActionBusy(false);
+                }
+              }}
+              className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              {trashActionBusy ? 'Emptying…' : 'Empty Trash Forever'}
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-slate-700 dark:text-emerald-100/85">
+          Every trashed announcement and user notification currently in Trash ({filterCounts.Trash} item{filterCounts.Trash === 1 ? '' : 's'}) will be permanently deleted with an audit record. This cannot be undone.
+        </p>
       </Modal>
     </div>
   );

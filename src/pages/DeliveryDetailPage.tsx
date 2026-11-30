@@ -123,12 +123,16 @@ export function DeliveryDetailPage({
     'all' | 'actionable' | 'delivered' | 'unconfigured'
   >('all');
 
+  const isLockedBySuperAdmin =
+    activeRole !== 'Super Admin' &&
+    selectedAnnouncement.trashedByRole === 'Super Admin';
   const canManageAnnouncement =
-    activeRole === 'Super Admin' ||
-    (activeRole === 'Organizer' &&
-      (!selectedAnnouncement.senderId ||
-        !currentUserId ||
-        selectedAnnouncement.senderId === currentUserId));
+    !isLockedBySuperAdmin &&
+    (activeRole === 'Super Admin' ||
+      (activeRole === 'Organizer' &&
+        (!selectedAnnouncement.senderId ||
+          !currentUserId ||
+          selectedAnnouncement.senderId === currentUserId)));
   const canManageAnnouncementDelete = canManageAnnouncement;
 
   const announcementDeliveries = useMemo(
@@ -232,6 +236,12 @@ export function DeliveryDetailPage({
             onChange={(e) => onSelectAnnouncement(e.target.value)}
             className="max-w-xs sm:max-w-md rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-950 focus:border-emerald-700 focus:outline-none dark:border-emerald-800/70 dark:bg-[#041811] dark:text-emerald-50 dark:focus:border-emerald-400 truncate"
           >
+            {selectedAnnouncement.trashedAt &&
+              !announcements.some((a) => a.id === selectedAnnouncement.id) && (
+                <option value={selectedAnnouncement.id}>
+                  [Trashed] {selectedAnnouncement.title}
+                </option>
+              )}
             {announcements.map((a) => (
               <option key={a.id} value={a.id}>
                 [{a.status}] {a.title}
@@ -253,7 +263,7 @@ export function DeliveryDetailPage({
                 Dispatch Now
               </button>
             )}
-          {canManageAnnouncement && (
+          {canManageAnnouncement && !selectedAnnouncement.trashedAt && (
             <button
               type="button"
               onClick={() => onEditAnnouncement(selectedAnnouncement)}
@@ -264,44 +274,52 @@ export function DeliveryDetailPage({
             </button>
           )}
           {selectedAnnouncement.trashedAt ? (
-            <>
-              {onRestoreAnnouncement && (
-                <button
-                  type="button"
-                  disabled={deleteBusy}
-                  onClick={async () => {
-                    setDeleteBusy(true);
-                    setDeleteError(null);
-                    try {
-                      const err = await onRestoreAnnouncement(selectedAnnouncement.id);
-                      if (typeof err === 'string' && err) {
-                        setDeleteError(err);
+            canManageAnnouncementDelete ? (
+              <>
+                {onRestoreAnnouncement && (
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={async () => {
+                      setDeleteBusy(true);
+                      setDeleteError(null);
+                      try {
+                        const err = await onRestoreAnnouncement(
+                          selectedAnnouncement.id
+                        );
+                        if (typeof err === 'string' && err) {
+                          setDeleteError(err);
+                        }
+                      } finally {
+                        setDeleteBusy(false);
                       }
-                    } finally {
-                      setDeleteBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-800/70 dark:bg-[#061D15] dark:text-emerald-200 whitespace-nowrap"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Restore Notice
-                </button>
-              )}
-              {canManageAnnouncementDelete && onPermanentDeleteAnnouncement && (
-                <button
-                  type="button"
-                  disabled={deleteBusy}
-                  onClick={() => {
-                    setDeleteError(null);
-                    setConfirmPermanentOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  Delete Forever
-                </button>
-              )}
-            </>
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-800/70 dark:bg-[#061D15] dark:text-emerald-200 whitespace-nowrap"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Restore Notice
+                  </button>
+                )}
+                {onPermanentDeleteAnnouncement && (
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmPermanentOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Delete Forever
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                Removed by Super Admin
+              </span>
+            )
           ) : (
             canManageAnnouncementDelete &&
             onDeleteAnnouncement && (
@@ -334,7 +352,8 @@ export function DeliveryDetailPage({
       {selectedAnnouncement.trashedAt && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
           This announcement is in the Recycle Bin (soft-deleted {formatDhakaDateTime(selectedAnnouncement.trashedAt)}
-          {selectedAnnouncement.trashedBy ? ` by ${selectedAnnouncement.trashedBy}` : ''}).
+          {selectedAnnouncement.trashedBy ? ` by ${selectedAnnouncement.trashedBy}` : ''}
+          {selectedAnnouncement.trashedByRole ? ` (${selectedAnnouncement.trashedByRole})` : ''}).
         </div>
       )}
 
@@ -493,30 +512,48 @@ export function DeliveryDetailPage({
             {personalStatus.archived ? 'Unarchive' : 'Archive'}
           </button>
           {selectedAnnouncement.trashedAt ? (
-            <>
-              {onRestoreAnnouncement && (
-                <button
-                  type="button"
-                  disabled={deleteBusy}
-                  onClick={async () => {
-                    setDeleteBusy(true);
-                    setDeleteError(null);
-                    try {
-                      const err = await onRestoreAnnouncement(selectedAnnouncement.id);
-                      if (typeof err === 'string' && err) {
-                        setDeleteError(err);
+            canManageAnnouncementDelete && (
+              <>
+                {onRestoreAnnouncement && (
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={async () => {
+                      setDeleteBusy(true);
+                      setDeleteError(null);
+                      try {
+                        const err = await onRestoreAnnouncement(
+                          selectedAnnouncement.id
+                        );
+                        if (typeof err === 'string' && err) {
+                          setDeleteError(err);
+                        }
+                      } finally {
+                        setDeleteBusy(false);
                       }
-                    } finally {
-                      setDeleteBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-[#09291E]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Restore
-                </button>
-              )}
-            </>
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-[#09291E]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Restore
+                  </button>
+                )}
+                {onPermanentDeleteAnnouncement && (
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmPermanentOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/30"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Delete Forever
+                  </button>
+                )}
+              </>
+            )
           ) : canManageAnnouncementDelete && onDeleteAnnouncement ? (
             <button
               type="button"

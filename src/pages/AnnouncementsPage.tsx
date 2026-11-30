@@ -4,6 +4,7 @@ import {
   Copy,
   Edit3,
   Eye,
+  Lock,
   Megaphone,
   PenSquare,
   RotateCcw,
@@ -119,13 +120,26 @@ export function AnnouncementsPage({
     return BAUST_ROOMS;
   }, [rooms]);
 
+  const isLockedBySuperAdmin = (ann: Announcement) =>
+    activeRole !== 'Super Admin' && ann.trashedByRole === 'Super Admin';
+
   const canDeleteNotice = (ann: Announcement) => {
+    if (isLockedBySuperAdmin(ann)) return false;
     if (activeRole === 'Super Admin') return true;
     if (activeRole === 'Organizer') {
       return !ann.senderId || !currentUserId || ann.senderId === currentUserId;
     }
     return false;
   };
+
+  const purgableTrashCount = useMemo(
+    () =>
+      scopedAnnouncements.filter(
+        (a) => Boolean(a.trashedAt) && canDeleteNotice(a)
+      ).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeRole, currentUserId, scopedAnnouncements]
+  );
 
   const statusCounts = useMemo(() => {
     const activeNotices = scopedAnnouncements.filter((a) => !a.trashedAt);
@@ -235,14 +249,14 @@ export function AnnouncementsPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {statusFilter === 'Trash' && (statusCounts.Trash ?? 0) > 0 && (
+          {statusFilter === 'Trash' && purgableTrashCount > 0 && (
             <button
               type="button"
               onClick={() => setEmptyTrashOpen(true)}
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-700 transition-colors hover:bg-red-100 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-950/80 whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Empty Trash ({statusCounts.Trash})
+              Empty Trash ({purgableTrashCount})
             </button>
           )}
           <button
@@ -500,6 +514,7 @@ export function AnnouncementsPage({
                           <div className="mt-1 text-[11px] font-medium text-red-700 dark:text-red-300">
                             Trashed {formatDhakaDateTime(ann.trashedAt)}
                             {ann.trashedBy ? ` · by ${ann.trashedBy}` : ''}
+                            {ann.trashedByRole ? ` (${ann.trashedByRole})` : ''}
                           </div>
                         )}
                       </td>
@@ -564,54 +579,63 @@ export function AnnouncementsPage({
                             <Eye className="h-3.5 w-3.5" />
                           </button>
                           {ann.trashedAt ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={actionBusy}
-                                title="Restore Announcement"
-                                aria-label={`Restore ${ann.title}`}
-                                onClick={async () => {
-                                  setActionBusy(true);
-                                  setActionError(null);
-                                  try {
-                                    const err = await onRestoreAnnouncement(ann.id);
-                                    if (typeof err === 'string' && err) {
-                                      setActionError(err);
-                                    }
-                                  } finally {
-                                    setActionBusy(false);
-                                  }
-                                }}
-                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-200/80 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950 disabled:opacity-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/60 dark:hover:text-emerald-50"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                Restore
-                              </button>
-                              {canDeleteNotice(ann) && (
+                            isLockedBySuperAdmin(ann) ? (
+                              <span className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                                <Lock className="h-3 w-3" />
+                                Super Admin Only
+                              </span>
+                            ) : (
+                              <>
                                 <button
                                   type="button"
                                   disabled={actionBusy}
-                                  title="Delete Forever"
-                                  aria-label={`Permanently delete ${ann.title}`}
-                                  onClick={() => setPermanentTarget(ann)}
-                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/60"
+                                  title="Restore Announcement"
+                                  aria-label={`Restore ${ann.title}`}
+                                  onClick={async () => {
+                                    setActionBusy(true);
+                                    setActionError(null);
+                                    try {
+                                      const err = await onRestoreAnnouncement(ann.id);
+                                      if (typeof err === 'string' && err) {
+                                        setActionError(err);
+                                      }
+                                    } finally {
+                                      setActionBusy(false);
+                                    }
+                                  }}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-200/80 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950 disabled:opacity-50 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/60 dark:hover:text-emerald-50"
                                 >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                  Delete
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  Restore
                                 </button>
-                              )}
-                            </>
+                                {canDeleteNotice(ann) && (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy}
+                                    title="Delete Forever"
+                                    aria-label={`Permanently delete ${ann.title}`}
+                                    onClick={() => setPermanentTarget(ann)}
+                                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/60"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    Delete
+                                  </button>
+                                )}
+                              </>
+                            )
                           ) : (
                             <>
-                              <button
-                                type="button"
-                                title="Edit Notice"
-                                aria-label={`Edit ${ann.title}`}
-                                onClick={() => onEditAnnouncement(ann)}
-                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200/80 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/60 dark:hover:text-emerald-50"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                              </button>
+                              {canDeleteNotice(ann) && (
+                                <button
+                                  type="button"
+                                  title="Edit Notice"
+                                  aria-label={`Edit ${ann.title}`}
+                                  onClick={() => onEditAnnouncement(ann)}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200/80 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950 dark:border-emerald-800/70 dark:text-emerald-200 dark:hover:bg-emerald-900/60 dark:hover:text-emerald-50"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 title="Duplicate Notice"

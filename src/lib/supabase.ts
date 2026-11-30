@@ -1518,6 +1518,9 @@ export async function fetchStaffNotificationAlerts(
     archivedAt: row.archived_at ? String(row.archived_at) : null,
     isDeleted: Boolean(row.is_deleted),
     deletedAt: row.deleted_at ? String(row.deleted_at) : null,
+    deletedBySuperAdmin: Boolean(row.deleted_by_super_admin),
+    deletedBy: row.deleted_by ? String(row.deleted_by) : null,
+    deletedByName: row.deleted_by_name ? String(row.deleted_by_name) : '',
     createdAt: String(row.created_at),
   }));
 }
@@ -1572,6 +1575,54 @@ export async function rpcMarkAllMyNotificationsRead(): Promise<void> {
   if (error && !isMissingRelationError(error)) {
     throw error;
   }
+}
+
+export async function rpcSuperAdminDeleteNotification(
+  notificationId: string,
+  permanent = false
+): Promise<{ affectedCount: number; announcementId?: string | null }> {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.rpc('super_admin_delete_notification', {
+    target_notification_id: notificationId,
+    p_permanent: permanent,
+  });
+  if (error) throw error;
+  const obj = (data ?? {}) as Record<string, unknown>;
+  return {
+    affectedCount: Number(obj.affectedCount ?? 0),
+    announcementId: obj.announcementId ? String(obj.announcementId) : null,
+  };
+}
+
+export async function rpcSuperAdminRestoreNotification(
+  notificationId: string
+): Promise<{ restoredCount: number; announcementId?: string | null }> {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.rpc('super_admin_restore_notification', {
+    target_notification_id: notificationId,
+  });
+  if (error) throw error;
+  const obj = (data ?? {}) as Record<string, unknown>;
+  return {
+    restoredCount: Number(obj.restoredCount ?? 0),
+    announcementId: obj.announcementId ? String(obj.announcementId) : null,
+  };
+}
+
+export async function rpcSuperAdminEmptyNotificationTrash(): Promise<{
+  purgedAnnouncements: number;
+  purgedNotifications: number;
+  totalPurged: number;
+}> {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.rpc('super_admin_empty_notification_trash');
+  if (error) throw error;
+  const obj = (data ?? {}) as Record<string, unknown>;
+  return {
+    purgedAnnouncements: Number(obj.purgedAnnouncements ?? 0),
+    purgedNotifications: Number(obj.purgedNotifications ?? 0),
+    totalPurged: Number(obj.totalPurged ?? 0),
+  };
 }
 
 // ============================================================================
